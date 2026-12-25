@@ -1,1 +1,39 @@
-
+{
+  "sources": [
+    {
+      "id": "caltrans",
+      "name": "Caltrans CCTV",
+      "country": "United States",
+      "region": "California",
+      "enabled": true,
+      "documentation": "https://cwwp2.dot.ca.gov/documentation/cctv/cctv.htm"
+    },
+    {
+      "id": "ontario",
+      "name": "Ontario 511",
+      "country": "Canada",
+      "region": "Ontario",
+      "enabled": true,
+      "requires_secret": "ONTARIO_API_KEY",
+      "documentation": "https://511on.ca/developers/doc"
+    },
+    {
+      "id": "tfl",
+      "name": "Transport for London JamCams",
+      "country": "United Kingdom",
+      "region": "London",
+      "enabled": true,
+      "optional_secret": "TFL_APP_KEY",
+      "documentation": "https://api.tfl.gov.uk/"
+    },
+    {
+      "id": "nsw",
+      "name": "Transport for NSW Live Traffic",
+      "country": "Australia",
+      "region": "New South Wales",
+      "enabled": true,
+      "requires_secret": "NSW_API_TOKEN",
+      "documentation": "https://api.transport.nsw.gov.au/"
+    }
+  ]
+}
