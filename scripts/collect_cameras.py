@@ -9,9 +9,18 @@ Ontario 511:
 - Retains HTTP 403 camera views as unverified.
 - Never treats HTTP 403 as proof that a camera is offline.
 
+Japan:
+- Collects roads and rivers independently from the ArcGIS service.
+- Uses paginated queries with WGS84 coordinates.
+- Validates direct image responses before accepting cameras.
+- Allows public HTTP image URLs for Japan only.
+- Uses bounded concurrent image validation.
+
 Database safety:
 - Previous records are preserved when a provider fails.
-- Previous records are also preserved when a provider returns zero cameras.
+- Previous records are preserved when a provider returns zero cameras.
+- Japan catalogs are protected against unusually large drops.
+- Exact duplicate stream URLs are avoided for newly collected Japan cameras.
 """
 
 import ipaddress
@@ -20,10 +29,11 @@ import os
 import re
 import socket
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urlencode, urlparse, urlunparse
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,11 +44,22 @@ TIMEOUT = 20
 MAX_API = 32 * 1024 * 1024
 MAX_PROBE = 256 * 1024
 
+JAPAN_SERVICE = (
+    "https://services.arcgis.com/wlVTGRSYTzAbjjiC/"
+    "ArcGIS/rest/services/CCD_Camera_ViewMap/FeatureServer"
+)
+
+JAPAN_BATCH_SIZE = 2000
+JAPAN_IMAGE_WORKERS = 12
+JAPAN_MIN_REPLACEMENT_RATIO = 0.50
+
 PREFIX = {
     "caltrans": "caltrans_",
     "ontario": "ontario_",
     "tfl": "tfl_",
-    "nsw": "nsw_"
+    "nsw": "nsw_",
+    "japan_roads": "japan_roads_",
+    "japan_rivers": "japan_rivers_"
 }
 
 
@@ -70,11 +91,19 @@ def valid_point(lat, lon):
     )
 
 
-def is_public_https(url):
+def is_public_url(url, allow_http=False):
+    """Accept only public network addresses and permitted schemes."""
+
     try:
         p = urlparse(url)
 
-        if p.scheme.lower() != "https" or not p.hostname:
+        scheme = p.scheme.lower()
+
+        if scheme != "https":
+            if not (allow_http and scheme == "http"):
+                return False
+
+        if not p.hostname:
             return False
 
         host = p.hostname.lower()
@@ -84,9 +113,11 @@ def is_public_https(url):
         ):
             return False
 
+        port = p.port or (443 if scheme == "https" else 80)
+
         infos = socket.getaddrinfo(
             host,
-            p.port or 443,
+            port,
             type=socket.SOCK_STREAM
         )
 
@@ -99,10 +130,14 @@ def is_public_https(url):
         return False
 
 
-def fetch(url, headers=None, limit=MAX_API):
-    if not is_public_https(url):
+def is_public_https(url):
+    return is_public_url(url, allow_http=False)
+
+
+def fetch(url, headers=None, limit=MAX_API, allow_http=False):
+    if not is_public_url(url, allow_http=allow_http):
         raise ValueError(
-            "Rejected non-public or non-HTTPS URL"
+            "Rejected non-public or disallowed URL"
         )
 
     request_headers = {
@@ -118,9 +153,12 @@ def fetch(url, headers=None, limit=MAX_API):
     with urlopen(req, timeout=TIMEOUT) as response:
         final_url = response.geturl()
 
-        if not is_public_https(final_url):
+        if not is_public_url(
+            final_url,
+            allow_http=allow_http
+        ):
             raise ValueError(
-                "Redirect target is not a public HTTPS URL"
+                "Redirect target is not a permitted public URL"
             )
 
         body = response.read(limit + 1)
@@ -137,8 +175,13 @@ def fetch(url, headers=None, limit=MAX_API):
         )
 
 
-def fetch_json(url, headers=None):
-    body, _, _ = fetch(url, headers)
+def fetch_json(url, headers=None, allow_http=False):
+    body, _, _ = fetch(
+        url,
+        headers,
+        allow_http=allow_http
+    )
+
     return json.loads(body.decode("utf-8-sig"))
 
 
@@ -168,7 +211,12 @@ def is_ontario_view_url(url):
         return False
 
 
-def validate_stream(url, declared="", allow_403=False):
+def validate_stream(
+    url,
+    declared="",
+    allow_403=False,
+    allow_http=False
+):
     """
     Probe a stream.
 
@@ -178,12 +226,15 @@ def validate_stream(url, declared="", allow_403=False):
       None
     """
 
-    if not is_public_https(url):
+    if not is_public_url(url, allow_http=allow_http):
         return None
 
     path = urlparse(url).path.lower()
     kind = declared.upper()
-    ontario_view = allow_403 and is_ontario_view_url(url)
+
+    ontario_view = (
+        allow_403 and is_ontario_view_url(url)
+    )
 
     if ".m3u8" in path or kind == "HLS":
         kind = "HLS"
@@ -205,9 +256,6 @@ def validate_stream(url, declared="", allow_403=False):
         kind = "IMAGE"
 
     if ontario_view:
-        # The Ontario /map/Cctv/ URL is an official camera-view
-        # endpoint. Request it like a browser navigation instead
-        # of forcing an image-only Range request.
         headers = {
             "Accept": (
                 "text/html,application/xhtml+xml,"
@@ -245,14 +293,14 @@ def validate_stream(url, declared="", allow_403=False):
         )
 
         headers["Referer"] = "https://511on.ca/"
-
         headers["Origin"] = "https://511on.ca"
 
     try:
         body, response_headers, final_url = fetch(
             url,
             headers,
-            MAX_PROBE
+            MAX_PROBE,
+            allow_http=allow_http
         )
 
         if not body:
@@ -262,9 +310,6 @@ def validate_stream(url, declared="", allow_403=False):
             response_headers.get("Content-Type")
         ).lower()
 
-        # Reject ordinary HTML pages and API responses.
-        # A browser showing a camera page does not automatically
-        # mean that the page URL is a directly loadable image.
         if (
             "text/html" in content_type
             or "application/json" in content_type
@@ -274,6 +319,7 @@ def validate_stream(url, declared="", allow_403=False):
                     "  Ontario view returned HTML; "
                     "not treating the page as a direct image"
                 )
+
             return None
 
         if kind == "HLS" or b"#EXTM3U" in body[:512]:
@@ -306,6 +352,7 @@ def validate_stream(url, declared="", allow_403=False):
                 "  Ontario image returned HTTP 403; "
                 "retaining as UNVERIFIED"
             )
+
             return "IMAGE_UNVERIFIED_403"
 
         log("  probe failed: " + str(exc)[:160])
@@ -334,7 +381,8 @@ def make_camera(
     source_url,
     declared="IMAGE",
     interval=5,
-    allow_403=False
+    allow_403=False,
+    allow_http=False
 ):
     lat = as_float(lat)
     lon = as_float(lon)
@@ -350,7 +398,8 @@ def make_camera(
     kind = validate_stream(
         url,
         declared,
-        allow_403=allow_403
+        allow_403=allow_403,
+        allow_http=allow_http
     )
 
     if not kind:
@@ -360,6 +409,15 @@ def make_camera(
 
     if unverified:
         kind = "IMAGE"
+
+    attribution = {
+        "caltrans": "Caltrans",
+        "ontario": "Ontario 511",
+        "tfl": "Transport for London",
+        "nsw": "Transport for NSW",
+        "japan_roads": "Japan MLIT / JICE / ESRI Japan",
+        "japan_rivers": "Japan MLIT / JICE / ESRI Japan"
+    }
 
     camera = {
         "id": PREFIX[source] + text(camera_id),
@@ -371,12 +429,7 @@ def make_camera(
         "latitude": lat,
         "longitude": lon,
         "streamType": kind,
-        "attribution": {
-            "caltrans": "Caltrans",
-            "ontario": "Ontario 511",
-            "tfl": "Transport for London",
-            "nsw": "Transport for NSW"
-        }[source],
+        "attribution": attribution[source],
         "sourceUrl": source_url,
         "imageUpdateIntervalMinutes": interval
     }
@@ -703,150 +756,105 @@ def collect_nsw():
     return result
 
 
-COLLECTORS = {
-    "caltrans": collect_caltrans,
-    "ontario": collect_ontario,
-    "tfl": collect_tfl,
-    "nsw": collect_nsw
-}
+def collect_japan_layer(source, layer_id, category, label):
+    """Collect one Japan ArcGIS layer independently."""
 
+    layer_url = f"{JAPAN_SERVICE}/{layer_id}"
+    query_url = layer_url + "/query"
 
-def load_db():
-    if not DB_PATH.exists():
-        return {
-            "schemaVersion": 1,
-            "generatedAt": None,
-            "cameraCount": 0,
-            "cameras": []
-        }
+    log(f"Japan {label}: checking layer metadata")
 
-    with DB_PATH.open(encoding="utf-8") as f:
-        data = json.load(f)
+    metadata = fetch_json(
+        layer_url + "?f=pjson"
+    )
 
-    if (
-        not isinstance(data, dict)
-        or not isinstance(data.get("cameras"), list)
-    ):
+    if not isinstance(metadata, dict):
         raise ValueError(
-            "Existing data/cameras.json is invalid; "
-            "refusing to overwrite"
+            f"Japan {label}: invalid layer metadata"
         )
 
-    return data
+    if metadata.get("error"):
+        raise ValueError(
+            f"Japan {label}: ArcGIS metadata error"
+        )
 
-
-def main():
-    db = load_db()
-
-    existing = {
-        item["id"]: item
-        for item in db.get("cameras", [])
-        if isinstance(item, dict) and item.get("id")
+    fields = {
+        text(field.get("name"))
+        for field in metadata.get("fields", [])
+        if isinstance(field, dict)
     }
 
-    successful = set()
-    new_by_source = {}
-
-    for source, collector in COLLECTORS.items():
-        try:
-            collected = collector()
-
-            if not isinstance(collected, list):
-                raise ValueError(
-                    "Collector returned an invalid result"
-                )
-
-            new_by_source[source] = collected
-            successful.add(source)
-
-        except Exception as exc:
-            log(
-                f"{source}: collection failed; "
-                f"old records retained: {exc}"
-            )
-
-    merged = dict(existing)
-    updated_sources = set()
-
-    for source in successful:
-        prefix = PREFIX[source]
-        new_cameras = new_by_source[source]
-
-        # Safety rule:
-        # Never delete an existing provider catalog merely because
-        # its collector returned an empty result.
-        if not new_cameras:
-            log(
-                f"{source}: returned zero cameras; "
-                "preserving previous records"
-            )
-            continue
-
-        merged = {
-            key: value
-            for key, value in merged.items()
-            if not key.startswith(prefix)
-        }
-
-        for camera in new_cameras:
-            camera_id = text(camera.get("id"))
-
-            if not camera_id:
-                continue
-
-            merged[camera_id] = camera
-
-        updated_sources.add(source)
-
-    cameras = sorted(
-        merged.values(),
-        key=lambda c: (
-            text(c.get("country")).casefold(),
-            text(c.get("city")).casefold(),
-            text(c.get("name")).casefold()
-        )
-    )
-
-    output = {
-        "schemaVersion": 1,
-        "generatedAt": datetime.now(timezone.utc).isoformat(),
-        "cameraCount": len(cameras),
-        "cameras": cameras
+    required_fields = {
+        "OBJECTID",
+        "title",
+        "PhotoURL",
+        "discription"
     }
 
-    DB_PATH.parent.mkdir(
-        parents=True,
-        exist_ok=True
+    if not required_fields.issubset(fields):
+        raise ValueError(
+            f"Japan {label}: required fields are missing"
+        )
+
+    if metadata.get("geometryType") != "esriGeometryPoint":
+        raise ValueError(
+            f"Japan {label}: unexpected geometry type"
+        )
+
+    capabilities = (
+        metadata.get("advancedQueryCapabilities") or {}
     )
 
-    temp = DB_PATH.with_suffix(".tmp")
-
-    with temp.open("w", encoding="utf-8") as f:
-        json.dump(
-            output,
-            f,
-            ensure_ascii=False,
-            indent=2
+    if not capabilities.get("supportsPagination"):
+        raise ValueError(
+            f"Japan {label}: pagination is not supported"
         )
-        f.write("\n")
 
-    temp.replace(DB_PATH)
+    batch_size = min(
+        JAPAN_BATCH_SIZE,
+        int(metadata.get("maxRecordCount") or JAPAN_BATCH_SIZE)
+    )
+
+    if batch_size < 1:
+        raise ValueError(
+            f"Japan {label}: invalid batch size"
+        )
 
     log(
-        f"Database saved: {len(cameras)} cameras; "
-        f"successful providers: {len(successful)}; "
-        f"providers updated: {len(updated_sources)}"
+        f"Japan {label}: metadata accepted; "
+        f"batch size {batch_size}"
     )
 
-    if not successful:
-        log(
-            "No provider succeeded. "
-            "Previous camera records were preserved."
+    rows = []
+    offset = 0
+    page_number = 0
+    seen_object_ids = set()
+
+    while True:
+        page_number += 1
+
+        if page_number > 10000:
+            raise ValueError(
+                f"Japan {label}: pagination safety limit reached"
+            )
+
+        params = {
+            "where": "1=1",
+            "outFields": (
+                "OBJECTID,title,PhotoURL,discription"
+            ),
+            "returnGeometry": "true",
+            "outSR": "4326",
+            "orderByFields": "OBJECTID ASC",
+            "resultOffset": str(offset),
+            "resultRecordCount": str(batch_size),
+            "f": "json"
+        }
+
+        request_url = (
+            query_url + "?" + urlencode(params)
         )
-        return 1
 
-    return 0
+        payload = fetch_json(request_url)
 
-
-if __name__ == "__main__":
-    sys.exit(main())
+        if not isinstance(payload, d
