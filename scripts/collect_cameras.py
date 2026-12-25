@@ -2,8 +2,16 @@
 #!/usr/bin/env python3
 """Collect official camera catalogs and publish validated camera JSON.
 
-Provider failures preserve previous records. Ontario camera views that return
-HTTP 403 to automated probes are retained as unverified, not as validated.
+Provider failures preserve previous records.
+
+Ontario 511:
+- Uses browser-like navigation headers for official CCTV view URLs.
+- Retains HTTP 403 camera views as unverified.
+- Never treats HTTP 403 as proof that a camera is offline.
+
+Database safety:
+- Previous records are preserved when a provider fails.
+- Previous records are also preserved when a provider returns zero cameras.
 """
 
 import ipaddress
@@ -21,7 +29,7 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[1]
 DB_PATH = ROOT / "data" / "cameras.json"
 
-UA = "WorldLiveCamerasDatabase/1.1"
+UA = "WorldLiveCamerasDatabase/1.2"
 TIMEOUT = 20
 MAX_API = 32 * 1024 * 1024
 MAX_PROBE = 256 * 1024
@@ -41,6 +49,7 @@ def log(message):
 def text(value, default=""):
     if value is None:
         return default
+
     value = str(value).strip()
     return value if value else default
 
@@ -145,6 +154,20 @@ def image_magic(data):
     )
 
 
+def is_ontario_view_url(url):
+    try:
+        parsed = urlparse(url)
+
+        return (
+            parsed.hostname
+            and parsed.hostname.lower() == "511on.ca"
+            and parsed.path.lower().startswith("/map/cctv/")
+        )
+
+    except Exception:
+        return False
+
+
 def validate_stream(url, declared="", allow_403=False):
     """
     Probe a stream.
@@ -160,6 +183,7 @@ def validate_stream(url, declared="", allow_403=False):
 
     path = urlparse(url).path.lower()
     kind = declared.upper()
+    ontario_view = allow_403 and is_ontario_view_url(url)
 
     if ".m3u8" in path or kind == "HLS":
         kind = "HLS"
@@ -180,28 +204,49 @@ def validate_stream(url, declared="", allow_403=False):
     ):
         kind = "IMAGE"
 
-    headers = {
-        "Accept": (
-            "application/vnd.apple.mpegurl,"
-            "application/x-mpegURL,"
-            "multipart/x-mixed-replace,"
-            "image/*,video/mp4,*/*"
-        ),
-        "Range": "bytes=0-65535",
-        "Cache-Control": "no-cache"
-    }
-
-    if allow_403:
-        headers.update({
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 "
-                "(KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
+    if ontario_view:
+        # The Ontario /map/Cctv/ URL is an official camera-view
+        # endpoint. Request it like a browser navigation instead
+        # of forcing an image-only Range request.
+        headers = {
+            "Accept": (
+                "text/html,application/xhtml+xml,"
+                "application/xml;q=0.9,"
+                "image/avif,image/webp,image/apng,"
+                "image/*,*/*;q=0.8"
             ),
             "Referer": "https://511on.ca/",
-            "Origin": "https://511on.ca"
-        })
+            "Origin": "https://511on.ca",
+            "Upgrade-Insecure-Requests": "1",
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "same-origin",
+            "Cache-Control": "no-cache"
+        }
+
+    else:
+        headers = {
+            "Accept": (
+                "application/vnd.apple.mpegurl,"
+                "application/x-mpegURL,"
+                "multipart/x-mixed-replace,"
+                "image/*,video/mp4,*/*"
+            ),
+            "Range": "bytes=0-65535",
+            "Cache-Control": "no-cache"
+        }
+
+    if allow_403:
+        headers["User-Agent"] = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 "
+            "(KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        )
+
+        headers["Referer"] = "https://511on.ca/"
+
+        headers["Origin"] = "https://511on.ca"
 
     try:
         body, response_headers, final_url = fetch(
@@ -217,15 +262,24 @@ def validate_stream(url, declared="", allow_403=False):
             response_headers.get("Content-Type")
         ).lower()
 
+        # Reject ordinary HTML pages and API responses.
+        # A browser showing a camera page does not automatically
+        # mean that the page URL is a directly loadable image.
         if (
             "text/html" in content_type
             or "application/json" in content_type
         ):
+            if ontario_view:
+                log(
+                    "  Ontario view returned HTML; "
+                    "not treating the page as a direct image"
+                )
             return None
 
         if kind == "HLS" or b"#EXTM3U" in body[:512]:
             if b"#EXTM3U" not in body[:512]:
                 return None
+
             return "HLS"
 
         if (
@@ -237,6 +291,7 @@ def validate_stream(url, declared="", allow_403=False):
                 or b"\xff\xd8" in body
             ):
                 return "MJPEG"
+
             return None
 
         if kind == "MP4" or content_type.startswith("video/"):
@@ -694,7 +749,14 @@ def main():
 
     for source, collector in COLLECTORS.items():
         try:
-            new_by_source[source] = collector()
+            collected = collector()
+
+            if not isinstance(collected, list):
+                raise ValueError(
+                    "Collector returned an invalid result"
+                )
+
+            new_by_source[source] = collected
             successful.add(source)
 
         except Exception as exc:
@@ -704,9 +766,21 @@ def main():
             )
 
     merged = dict(existing)
+    updated_sources = set()
 
     for source in successful:
         prefix = PREFIX[source]
+        new_cameras = new_by_source[source]
+
+        # Safety rule:
+        # Never delete an existing provider catalog merely because
+        # its collector returned an empty result.
+        if not new_cameras:
+            log(
+                f"{source}: returned zero cameras; "
+                "preserving previous records"
+            )
+            continue
 
         merged = {
             key: value
@@ -714,8 +788,15 @@ def main():
             if not key.startswith(prefix)
         }
 
-        for camera in new_by_source[source]:
-            merged[camera["id"]] = camera
+        for camera in new_cameras:
+            camera_id = text(camera.get("id"))
+
+            if not camera_id:
+                continue
+
+            merged[camera_id] = camera
+
+        updated_sources.add(source)
 
     cameras = sorted(
         merged.values(),
@@ -753,7 +834,8 @@ def main():
 
     log(
         f"Database saved: {len(cameras)} cameras; "
-        f"successful providers: {len(successful)}"
+        f"successful providers: {len(successful)}; "
+        f"providers updated: {len(updated_sources)}"
     )
 
     if not successful:
