@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 """Collect public NSW and Queensland traffic cameras and merge them safely."""
 
@@ -14,10 +15,14 @@ from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 
 
+# ==================================================
+# Configuration
+# ==================================================
+
 ROOT = Path(__file__).resolve().parents[1]
 DB = ROOT / "data" / "cameras.json"
 
-USER_AGENT = "WorldLiveCamerasDatabase/1.4"
+USER_AGENT = "WorldLiveCamerasDatabase/1.5"
 TIMEOUT = 25
 MAX_API_BYTES = 32 * 1024 * 1024
 IMAGE_CHECK_BYTES = 64 * 1024
@@ -57,6 +62,10 @@ SOURCES = {
 }
 
 
+# ==================================================
+# Logging and text helpers
+# ==================================================
+
 def log(message):
     print(message, flush=True)
 
@@ -84,8 +93,12 @@ def as_float(value):
         return None
 
 
+# ==================================================
+# Public URL validation
+# ==================================================
+
 def is_public_url(url, allowed_schemes=("https",)):
-    """Reject local/private destinations and unsafe redirect targets."""
+    """Reject local/private destinations and unsafe redirects."""
 
     try:
         parsed = urlparse(str(url))
@@ -128,6 +141,10 @@ def is_public_url(url, allowed_schemes=("https",)):
     except (OSError, ValueError, TypeError):
         return False
 
+
+# ==================================================
+# HTTP helpers
+# ==================================================
 
 def read_limited(response, limit):
     body = response.read(limit + 1)
@@ -192,11 +209,25 @@ def fetch_json(url):
         raise ValueError("ArcGIS: " + message)
 
     return data
-    def image_magic(body):
+
+
+# ==================================================
+# Image validation
+# ==================================================
+
+def image_magic(body):
+    """Recognize common image file signatures."""
+
+    if not body:
+        return False
+
     return (
         body.startswith(b"\xff\xd8\xff")
         or body.startswith(b"\x89PNG\r\n\x1a\n")
         or body.startswith(b"GIF8")
+        or body.startswith(b"BM")
+        or body.startswith(b"II*\x00")
+        or body.startswith(b"MM\x00*")
         or (
             len(body) >= 12
             and body.startswith(b"RIFF")
@@ -215,7 +246,9 @@ def image_is_live(url):
         url,
         headers={
             "User-Agent": USER_AGENT,
-            "Accept": "image/jpeg,image/png,image/webp,image/gif,*/*;q=0.5",
+            "Accept": (
+                "image/jpeg,image/png,image/webp,image/gif,*/*;q=0.5"
+            ),
             "Range": f"bytes=0-{IMAGE_CHECK_BYTES - 1}",
             "Cache-Control": "no-cache",
         },
@@ -254,6 +287,10 @@ def image_is_live(url):
     ):
         return False
 
+
+# ==================================================
+# ArcGIS pagination
+# ==================================================
 
 def arcgis_pages(source):
     cfg = SOURCES[source]
@@ -319,6 +356,10 @@ def arcgis_pages(source):
         f"{source.upper()}: pagination safety limit reached"
     )
 
+
+# ==================================================
+# Camera conversion
+# ==================================================
 
 def make_camera(source, feature):
 
@@ -419,7 +460,13 @@ def make_camera(source, feature):
         "sourceUrl": cfg["service_url"],
         "imageUpdateIntervalMinutes": 1,
     }
-    def collect(source):
+
+
+# ==================================================
+# Collect one source
+# ==================================================
+
+def collect(source):
 
     candidates = []
     seen_ids = set()
@@ -483,6 +530,10 @@ def make_camera(source, feature):
     return valid
 
 
+# ==================================================
+# Database loading
+# ==================================================
+
 def load_database():
 
     if not DB.exists():
@@ -517,6 +568,10 @@ def load_database():
 
     return data
 
+
+# ==================================================
+# Safe merge
+# ==================================================
 
 def merge_source(merged, source, found):
 
@@ -568,7 +623,13 @@ def merge_source(merged, source, found):
     )
 
     return True
-    def main():
+
+
+# ==================================================
+# Main
+# ==================================================
+
+def main():
 
     data = load_database()
 
