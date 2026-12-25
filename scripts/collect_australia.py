@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 """Collect public NSW and Queensland traffic cameras and merge them safely."""
 
@@ -7,8 +6,10 @@ import ipaddress
 import json
 import re
 import socket
+import time
 
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
@@ -22,13 +23,22 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[1]
 DB = ROOT / "data" / "cameras.json"
 
-USER_AGENT = "WorldLiveCamerasDatabase/1.5"
-TIMEOUT = 25
+USER_AGENT = "WorldLiveCamerasDatabase/1.6"
+TIMEOUT = 30
 MAX_API_BYTES = 32 * 1024 * 1024
 IMAGE_CHECK_BYTES = 64 * 1024
 IMAGE_WORKERS = 12
 MIN_REPLACEMENT_RATIO = 0.50
 MAX_PAGES = 10000
+
+HTTP_RETRIES = 4
+IMAGE_RETRIES = 3
+RETRY_BASE_SECONDS = 2
+MAX_RETRY_SECONDS = 30
+
+RETRYABLE_HTTP_CODES = {
+    408, 425, 429, 500, 502, 503, 504
+}
 
 
 SOURCES = {
@@ -50,12 +60,12 @@ SOURCES = {
         "prefix": "qld_",
         "provider": "Queensland Department of Transport and Main Roads",
         "service_url": (
-            "https://spatial-gis.information.qld.gov.au/arcgis/rest/services/"
-            "Transportation/StateRoadInformation/MapServer/4"
+            "https://spatial-gis.information.qld.gov.au/arcgis/rest/"
+            "services/Transportation/StateRoadInformation/MapServer/4"
         ),
         "query_url": (
-            "https://spatial-gis.information.qld.gov.au/arcgis/rest/services/"
-            "Transportation/StateRoadInformation/MapServer/4/query"
+            "https://spatial-gis.information.qld.gov.au/arcgis/rest/"
+            "services/Transportation/StateRoadInformation/MapServer/4/query"
         ),
         "page_size": 2000,
     },
@@ -143,8 +153,52 @@ def is_public_url(url, allowed_schemes=("https",)):
 
 
 # ==================================================
-# HTTP helpers
+# HTTP retry helpers
 # ==================================================
+
+def retry_delay(attempt, response=None):
+    """
+    Calculate a bounded retry delay.
+
+    Respect Retry-After when the server provides it.
+    """
+
+    if response is not None:
+        retry_after = response.headers.get("Retry-After")
+
+        if retry_after:
+            try:
+                seconds = float(retry_after)
+
+                return min(
+                    max(seconds, 1),
+                    MAX_RETRY_SECONDS
+                )
+
+            except (TypeError, ValueError):
+                try:
+                    retry_date = parsedate_to_datetime(
+                        retry_after
+                    )
+
+                    seconds = (
+                        retry_date
+                        - datetime.now(timezone.utc)
+                    ).total_seconds()
+
+                    return min(
+                        max(seconds, 1),
+                        MAX_RETRY_SECONDS
+                    )
+
+                except (TypeError, ValueError, OverflowError):
+                    pass
+
+    return min(
+        RETRY_BASE_SECONDS * (2 ** attempt),
+        MAX_RETRY_SECONDS
+    )
+
 
 def read_limited(response, limit):
     body = response.read(limit + 1)
@@ -157,58 +211,156 @@ def read_limited(response, limit):
     return body
 
 
+# ==================================================
+# JSON API requests
+# ==================================================
+
 def fetch_json(url):
+    """
+    Fetch JSON with retries for temporary server failures.
+
+    Permanent HTTP errors are not retried.
+    """
+
     if not is_public_url(url):
         raise ValueError(
             "Rejected non-public HTTPS API URL"
         )
 
-    request = Request(
-        url,
-        headers={
-            "User-Agent": USER_AGENT,
-            "Accept": "application/json, application/geo+json",
-        },
-    )
+    last_error = None
 
-    with urlopen(request, timeout=TIMEOUT) as response:
+    for attempt in range(HTTP_RETRIES):
 
-        if not is_public_url(response.geturl()):
-            raise ValueError(
-                "API redirected to a non-public URL"
-            )
-
-        body = read_limited(
-            response,
-            MAX_API_BYTES
+        request = Request(
+            url,
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept": (
+                    "application/json, "
+                    "application/geo+json, "
+                    "*/*"
+                ),
+                "Cache-Control": "no-cache",
+            },
         )
 
-    data = json.loads(
-        body.decode("utf-8-sig")
+        try:
+
+            with urlopen(
+                request,
+                timeout=TIMEOUT
+            ) as response:
+
+                final_url = response.geturl()
+
+                if not is_public_url(final_url):
+                    raise ValueError(
+                        "API redirected to a non-public URL"
+                    )
+
+                body = read_limited(
+                    response,
+                    MAX_API_BYTES
+                )
+
+            data = json.loads(
+                body.decode("utf-8-sig")
+            )
+
+            if not isinstance(data, dict):
+                raise ValueError(
+                    "ArcGIS returned a non-object response"
+                )
+
+            if data.get("error"):
+                error = data["error"]
+
+                if isinstance(error, dict):
+                    message = clean(
+                        error.get("message"),
+                        "unknown ArcGIS error"
+                    )
+                    code = error.get("code")
+                else:
+                    message = clean(
+                        error,
+                        "unknown ArcGIS error"
+                    )
+                    code = None
+
+                # ArcGIS sometimes reports temporary server errors
+                # inside a JSON response rather than HTTP status.
+                if (
+                    code in RETRYABLE_HTTP_CODES
+                    and attempt < HTTP_RETRIES - 1
+                ):
+                    delay = retry_delay(attempt)
+
+                    log(
+                        f"API temporary error {code}; "
+                        f"retrying in {delay:.1f}s "
+                        f"({attempt + 1}/{HTTP_RETRIES})"
+                    )
+
+                    time.sleep(delay)
+                    continue
+
+                raise ValueError(
+                    f"ArcGIS error {code}: {message}"
+                )
+
+            return data
+
+        except HTTPError as exc:
+
+            last_error = exc
+
+            if (
+                exc.code not in RETRYABLE_HTTP_CODES
+                or attempt >= HTTP_RETRIES - 1
+            ):
+                raise
+
+            delay = retry_delay(
+                attempt,
+                exc
+            )
+
+            log(
+                f"HTTP {exc.code}; retrying API request "
+                f"in {delay:.1f}s "
+                f"({attempt + 1}/{HTTP_RETRIES})"
+            )
+
+            time.sleep(delay)
+
+        except (
+            URLError,
+            TimeoutError,
+            ConnectionError
+        ) as exc:
+
+            last_error = exc
+
+            if attempt >= HTTP_RETRIES - 1:
+                raise
+
+            delay = retry_delay(attempt)
+
+            log(
+                f"Temporary network error: {exc}; "
+                f"retrying in {delay:.1f}s "
+                f"({attempt + 1}/{HTTP_RETRIES})"
+            )
+
+            time.sleep(delay)
+
+    if last_error:
+        raise last_error
+
+    raise RuntimeError(
+        "API request failed without a response"
     )
-
-    if not isinstance(data, dict):
-        raise ValueError(
-            "ArcGIS returned a non-object response"
-        )
-
-    if data.get("error"):
-        error = data["error"]
-
-        if isinstance(error, dict):
-            message = clean(
-                error.get("message"),
-                "unknown ArcGIS error"
-            )
-        else:
-            message = clean(
-                error,
-                "unknown ArcGIS error"
-            )
-
-        raise ValueError("ArcGIS: " + message)
-
-    return data
 
 
 # ==================================================
@@ -236,56 +388,147 @@ def image_magic(body):
     )
 
 
-def image_is_live(url):
-    """Check image signature without downloading the full image."""
+def check_image_request(url, use_range):
+    """
+    Perform one image request.
 
-    if not is_public_url(url, ("http", "https")):
-        return False
+    A second request without Range is useful for servers that
+    reject or mishandle partial-content requests.
+    """
+
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": (
+            "image/jpeg,image/png,image/webp,"
+            "image/gif,image/*,*/*;q=0.5"
+        ),
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+    }
+
+    if use_range:
+        headers["Range"] = (
+            f"bytes=0-{IMAGE_CHECK_BYTES - 1}"
+        )
 
     request = Request(
         url,
-        headers={
-            "User-Agent": USER_AGENT,
-            "Accept": (
-                "image/jpeg,image/png,image/webp,image/gif,*/*;q=0.5"
-            ),
-            "Range": f"bytes=0-{IMAGE_CHECK_BYTES - 1}",
-            "Cache-Control": "no-cache",
-        },
+        headers=headers
     )
 
-    try:
-        with urlopen(request, timeout=TIMEOUT) as response:
+    with urlopen(
+        request,
+        timeout=TIMEOUT
+    ) as response:
 
-            if not is_public_url(
-                response.geturl(),
-                ("http", "https")
-            ):
-                return False
+        final_url = response.geturl()
 
-            content_type = clean(
-                response.headers.get("Content-Type")
-            ).lower()
+        if not is_public_url(
+            final_url,
+            ("http", "https")
+        ):
+            return False
 
-            if (
-                "text/html" in content_type
-                or "application/json" in content_type
-                or "text/plain" in content_type
-            ):
-                return False
+        content_type = clean(
+            response.headers.get("Content-Type")
+        ).lower()
 
-            body = response.read(IMAGE_CHECK_BYTES)
+        # Never accept a web page or JSON response as an image.
+        if (
+            "text/html" in content_type
+            or "application/json" in content_type
+            or "text/plain" in content_type
+            or "xml" in content_type
+        ):
+            return False
 
-            return image_magic(body)
+        body = response.read(
+            IMAGE_CHECK_BYTES
+        )
 
-    except (
-        HTTPError,
-        URLError,
-        TimeoutError,
-        OSError,
-        ValueError
+        return image_magic(body)
+
+
+def image_is_live(url):
+    """
+    Validate a direct image URL.
+
+    First try a partial request. If that fails, retry using
+    a normal GET request without the Range header.
+
+    HTML pages are always rejected.
+    """
+
+    if not is_public_url(
+        url,
+        ("http", "https")
     ):
         return False
+
+    last_error = None
+
+    for attempt in range(IMAGE_RETRIES):
+
+        # Attempt 1 uses Range.
+        # Later attempts use a normal GET request.
+        use_range = attempt == 0
+
+        try:
+
+            if check_image_request(
+                url,
+                use_range
+            ):
+                return True
+
+            # A valid HTTP response with non-image content
+            # is not accepted as a camera image.
+            return False
+
+        except HTTPError as exc:
+
+            last_error = exc
+
+            # A server may reject Range requests.
+            # The next attempt will use a normal GET.
+            if attempt >= IMAGE_RETRIES - 1:
+                break
+
+            if exc.code not in (
+                403, 408, 416, 425, 429,
+                500, 502, 503, 504
+            ):
+                return False
+
+            delay = retry_delay(
+                attempt,
+                exc
+            )
+
+            time.sleep(delay)
+
+        except (
+            URLError,
+            TimeoutError,
+            ConnectionError,
+            OSError
+        ) as exc:
+
+            last_error = exc
+
+            if attempt >= IMAGE_RETRIES - 1:
+                break
+
+            delay = retry_delay(attempt)
+            time.sleep(delay)
+
+        except ValueError:
+            return False
+
+    if last_error:
+        return False
+
+    return False
 
 
 # ==================================================
@@ -318,6 +561,7 @@ def arcgis_pages(source):
         )
 
         payload = fetch_json(url)
+
         features = payload.get("features")
 
         if not isinstance(features, list):
@@ -431,6 +675,8 @@ def make_camera(source, feature):
             "Queensland"
         )
 
+        # Queensland's official data identifies image_url
+        # as the current JPEG image URL.
         image_url = clean(
             properties.get("image_url")
         )
@@ -479,7 +725,10 @@ def collect(source):
             if not isinstance(feature, dict):
                 continue
 
-            camera = make_camera(source, feature)
+            camera = make_camera(
+                source,
+                feature
+            )
 
             if camera is None:
                 continue
@@ -487,7 +736,10 @@ def collect(source):
             camera_id = camera["id"]
             image_url = camera["streamUrl"].strip().lower()
 
-            if camera_id in seen_ids or image_url in seen_urls:
+            if (
+                camera_id in seen_ids
+                or image_url in seen_urls
+            ):
                 continue
 
             seen_ids.add(camera_id)
@@ -517,7 +769,10 @@ def collect(source):
             candidates,
         )
 
-        for camera, is_valid in zip(candidates, checks):
+        for camera, is_valid in zip(
+            candidates,
+            checks
+        ):
 
             if is_valid:
                 valid.append(camera)
@@ -545,7 +800,11 @@ def load_database():
             "cameras": [],
         }
 
-    with DB.open("r", encoding="utf-8") as handle:
+    with DB.open(
+        "r",
+        encoding="utf-8"
+    ) as handle:
+
         data = json.load(handle)
 
     if (
@@ -646,7 +905,11 @@ def main():
 
             found = collect(source)
 
-            if merge_source(merged, source, found):
+            if merge_source(
+                merged,
+                source,
+                found
+            ):
                 updated_sources.append(source)
 
         except Exception as exc:
