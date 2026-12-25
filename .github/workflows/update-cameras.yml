@@ -40,6 +40,16 @@ jobs:
         run: |
           python scripts/collect_cameras.py
 
+      - name: Collect Australian cameras
+        env:
+          NSW_API_TOKEN: ${{ secrets.NSW_API_TOKEN }}
+        run: |
+          python scripts/collect_australia.py
+
+      - name: Validate camera database
+        run: |
+          python -m json.tool data/cameras.json > /dev/null
+
       - name: Commit updated database
         run: |
           git config user.name "github-actions[bot]"
