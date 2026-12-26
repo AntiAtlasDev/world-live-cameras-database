@@ -1,10 +1,6 @@
-#!/usr/bin/env python3
-"""Collect verified official iPanda live cameras in China.
 
-A camera is accepted only when its HLS playlist and a media segment are
-reachable and contain recognizable media data. On failure, old China records
-are retained and the database is not overwritten.
-"""
+#!/usr/bin/env python3
+"""Collect verified official iPanda live cameras in China."""
 
 import concurrent.futures
 import json
@@ -26,9 +22,13 @@ PLAYLIST_LIMIT = 1024 * 1024
 SEGMENT_LIMIT = 65536
 WORKERS = 4
 MIN_REPLACEMENT_RATIO = 0.50
-USER_AGENT = "Mozilla/5.0 (compatible; WorldLiveCamerasDatabase/1.1)"
 
-# CCTV/iPanda live pages; the CDN HLS endpoints are runtime-validated below.
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+
 CAMERAS = (
     {
         "id": "chengdu_panda_base",
@@ -60,82 +60,160 @@ log = logging.getLogger("china")
 def public_url(value):
     try:
         parsed = urlparse(value.strip())
-        return parsed.scheme in ("http", "https") and bool(parsed.hostname) \
-            and not parsed.username and not parsed.password
+        return (
+            parsed.scheme in ("http", "https")
+            and bool(parsed.hostname)
+            and not parsed.username
+            and not parsed.password
+        )
     except Exception:
         return False
 
 
-def get_bytes(url, limit, extra_headers=None):
-    headers = {"User-Agent": USER_AGENT, "Accept": "*/*"}
+def get_bytes(url, limit, extra_headers=None, referer=None):
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Connection": "keep-alive",
+    }
+
+    if referer:
+        headers["Referer"] = referer
+
+        parsed_referer = urlparse(referer)
+        if parsed_referer.scheme and parsed_referer.netloc:
+            headers["Origin"] = (
+                parsed_referer.scheme + "://" + parsed_referer.netloc
+            )
+
     if extra_headers:
         headers.update(extra_headers)
+
     request = Request(url, headers=headers)
+
     with urlopen(request, timeout=TIMEOUT) as response:
         status = response.status
         data = response.read(limit + 1)
+
     if len(data) > limit:
         raise RuntimeError("Response exceeded size limit")
+
     if status not in (200, 206):
         raise RuntimeError("HTTP status {}".format(status))
+
     return data
 
 
-def validate_hls(url):
+def validate_hls(url, referer=None):
     if not public_url(url):
         raise ValueError("Invalid stream URL")
 
-    raw = get_bytes(url, PLAYLIST_LIMIT, {
-        "Accept": "application/vnd.apple.mpegurl,application/x-mpegURL,*/*",
+    playlist_headers = {
+        "Accept": (
+            "application/vnd.apple.mpegurl,"
+            "application/x-mpegURL,*/*"
+        ),
         "Cache-Control": "no-cache",
-    })
+    }
+
+    raw = get_bytes(
+        url,
+        PLAYLIST_LIMIT,
+        playlist_headers,
+        referer,
+    )
+
     text = raw.decode("utf-8-sig", "replace").strip()
+
     if not text.startswith("#EXTM3U"):
         raise RuntimeError("Endpoint did not return an HLS playlist")
 
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    lines = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip()
+    ]
+
     if not any(line.startswith("#EXT-X-") for line in lines):
         raise RuntimeError("Playlist has no HLS media tags")
 
     base_url = url
     variant = None
+
     for index, line in enumerate(lines[:-1]):
         if line.startswith("#EXT-X-STREAM-INF:"):
             next_line = lines[index + 1]
+
             if not next_line.startswith("#"):
                 variant = urljoin(url, next_line)
                 break
 
     if variant:
-        variant_raw = get_bytes(variant, PLAYLIST_LIMIT, {
-            "Accept": "application/vnd.apple.mpegurl,application/x-mpegURL,*/*",
-            "Cache-Control": "no-cache",
-        })
-        variant_text = variant_raw.decode("utf-8-sig", "replace").strip()
+        variant_raw = get_bytes(
+            variant,
+            PLAYLIST_LIMIT,
+            playlist_headers,
+            referer,
+        )
+
+        variant_text = variant_raw.decode(
+            "utf-8-sig", "replace"
+        ).strip()
+
         if not variant_text.startswith("#EXTM3U"):
             raise RuntimeError("Variant playlist is invalid")
-        lines = [line.strip() for line in variant_text.splitlines() if line.strip()]
+
+        lines = [
+            line.strip()
+            for line in variant_text.splitlines()
+            if line.strip()
+        ]
+
         base_url = variant
 
     segment_url = None
+
     for line in lines:
         if line.startswith("#"):
             continue
-        if re.search(r"\.(?:ts|m4s|mp4|aac)(?:\?|$)", line, re.I):
+
+        if re.search(
+            r"\.(?:ts|m4s|mp4|aac)(?:\?|$)",
+            line,
+            re.I,
+        ):
             segment_url = urljoin(base_url, line)
             break
-    if not segment_url:
-        raise RuntimeError("No recognizable media segment in playlist")
 
-    segment = get_bytes(segment_url, SEGMENT_LIMIT, {
-        "Range": "bytes=0-65535",
-        "Cache-Control": "no-cache",
-    })
+    if not segment_url:
+        raise RuntimeError(
+            "No recognizable media segment in playlist"
+        )
+
+    segment = get_bytes(
+        segment_url,
+        SEGMENT_LIMIT,
+        {
+            "Range": "bytes=0-65535",
+            "Cache-Control": "no-cache",
+        },
+        referer,
+    )
+
     ts = segment.startswith(b"\x47")
-    fmp4 = any(tag in segment[:64] for tag in (b"ftyp", b"styp", b"moof"))
+
+    fmp4 = any(
+        tag in segment[:64]
+        for tag in (b"ftyp", b"styp", b"moof")
+    )
+
     aac = segment.startswith((b"\xff\xf1", b"\xff\xf9"))
+
     if not (ts or fmp4 or aac):
-        raise RuntimeError("Segment does not contain recognizable media data")
+        raise RuntimeError(
+            "Segment does not contain recognizable media data"
+        )
 
 
 def make_record(item):
@@ -155,101 +233,193 @@ def make_record(item):
 
 
 def collect_verified():
-    candidates = [make_record(item) for item in CAMERAS]
+    candidates = [
+        make_record(item)
+        for item in CAMERAS
+    ]
 
     def check(camera):
         try:
-            validate_hls(camera["streamUrl"])
-            log.info("Verified HLS camera: %s", camera["name"])
+            validate_hls(
+                camera["streamUrl"],
+                camera["sourceUrl"],
+            )
+
+            log.info(
+                "Verified HLS camera: %s",
+                camera["name"],
+            )
+
             return camera
+
         except Exception as exc:
-            log.warning("Rejected %s: %s", camera["name"], exc)
+            log.warning(
+                "Rejected %s: %s",
+                camera["name"],
+                exc,
+            )
             return None
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        return [item for item in pool.map(check, candidates) if item]
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=WORKERS
+    ) as pool:
+        return [
+            item
+            for item in pool.map(check, candidates)
+            if item
+        ]
 
 
 def load_database():
     if not DATABASE_FILE.exists():
         raise FileNotFoundError(str(DATABASE_FILE))
+
     with DATABASE_FILE.open(encoding="utf-8") as handle:
         data = json.load(handle)
-    if not isinstance(data, dict) or not isinstance(data.get("cameras"), list):
-        raise ValueError("Invalid camera database; refusing to overwrite")
+
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("cameras"), list)
+    ):
+        raise ValueError(
+            "Invalid camera database; refusing to overwrite"
+        )
+
     return data
 
 
 def save_database(data):
-    DATABASE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(
-        prefix="cameras_", suffix=".json", dir=str(DATABASE_FILE.parent)
+    DATABASE_FILE.parent.mkdir(
+        parents=True,
+        exist_ok=True,
     )
+
+    fd, temp_name = tempfile.mkstemp(
+        prefix="cameras_",
+        suffix=".json",
+        dir=str(DATABASE_FILE.parent),
+    )
+
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, ensure_ascii=False, indent=2)
+        with os.fdopen(
+            fd,
+            "w",
+            encoding="utf-8",
+        ) as handle:
+            json.dump(
+                data,
+                handle,
+                ensure_ascii=False,
+                indent=2,
+            )
             handle.write("\n")
+
         os.replace(temp_name, DATABASE_FILE)
+
     except Exception:
         try:
             os.unlink(temp_name)
         except OSError:
             pass
+
         raise
 
 
 def main():
     log.info("Starting China iPanda collection")
+
     database = load_database()
     verified = collect_verified()
+
     if not verified:
-        raise RuntimeError("No China HLS streams passed validation; old records retained")
+        raise RuntimeError(
+            "No China HLS streams passed validation; "
+            "old records retained"
+        )
 
     old = database["cameras"]
+
     old_count = sum(
-        1 for camera in old
-        if isinstance(camera, dict) and str(camera.get("id", "")).startswith(PREFIX)
+        1
+        for camera in old
+        if isinstance(camera, dict)
+        and str(camera.get("id", "")).startswith(PREFIX)
     )
-    if old_count and len(verified) < old_count * MIN_REPLACEMENT_RATIO:
+
+    if (
+        old_count
+        and len(verified) < old_count * MIN_REPLACEMENT_RATIO
+    ):
         raise RuntimeError(
-            "Replacement safety check failed ({} verified / {} existing); "
-            "old China records retained".format(len(verified), old_count)
+            "Replacement safety check failed "
+            "({} verified / {} existing); "
+            "old China records retained".format(
+                len(verified),
+                old_count,
+            )
         )
 
     retained = [
-        camera for camera in old
-        if not (isinstance(camera, dict)
-                and str(camera.get("id", "")).startswith(PREFIX))
+        camera
+        for camera in old
+        if not (
+            isinstance(camera, dict)
+            and str(camera.get("id", "")).startswith(PREFIX)
+        )
     ]
+
     used_urls = {
         str(camera.get("streamUrl", "")).strip().lower()
-        for camera in retained if isinstance(camera, dict)
+        for camera in retained
+        if isinstance(camera, dict)
     }
+
     additions = []
+
     for camera in verified:
         url = camera["streamUrl"].strip().lower()
+
         if url in used_urls:
-            log.warning("Skipping duplicate stream URL: %s", camera["name"])
+            log.warning(
+                "Skipping duplicate stream URL: %s",
+                camera["name"],
+            )
             continue
+
         additions.append(camera)
         used_urls.add(url)
 
     if not additions:
-        raise RuntimeError("All verified China streams duplicate existing records")
+        raise RuntimeError(
+            "All verified China streams duplicate existing records"
+        )
 
     merged = retained + additions
+
     database["cameras"] = merged
     database["cameraCount"] = len(merged)
-    database["generatedAt"] = datetime.now(timezone.utc).isoformat()
+    database["generatedAt"] = datetime.now(
+        timezone.utc
+    ).isoformat()
+
     save_database(database)
 
-    log.info("China update complete: %s verified cameras", len(additions))
-    log.info("Total database cameras: %s", len(merged))
+    log.info(
+        "China update complete: %s verified cameras",
+        len(additions),
+    )
+
+    log.info(
+        "Total database cameras: %s",
+        len(merged),
+    )
 
 
 if __name__ == "__main__":
     try:
         main()
     except Exception:
-        log.exception("China collection failed; existing database was not replaced")
+        log.exception(
+            "China collection failed; existing database was not replaced"
+        )
         raise
