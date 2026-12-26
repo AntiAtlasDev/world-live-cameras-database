@@ -1,15 +1,6 @@
 
 #!/usr/bin/env python3
-"""Collect Australian traffic cameras from official NSW and Queensland APIs.
-
-Primary sources:
-- Transport for NSW Live Traffic Cameras API
-- Queensland QLDTraffic Webcams API
-
-ArcGIS endpoints are used as fallbacks.
-Existing camera records are preserved when a source fails or returns
-too few cameras.
-"""
+"""Collect official NSW and Queensland traffic cameras safely."""
 
 import concurrent.futures
 import ipaddress
@@ -17,25 +8,33 @@ import json
 import os
 import re
 import socket
+import time
+
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 
+
 ROOT = Path(__file__).resolve().parents[1]
 DB = ROOT / "data" / "cameras.json"
 
-UA = "WorldLiveCamerasDatabase/1.4"
-TIMEOUT = 25
-MAX_API = 32 * 1024 * 1024
-MAX_IMAGE = 256 * 1024
-IMAGE_WORKERS = 12
-MIN_REPLACEMENT_RATIO = 0.50
-MAX_ARCGIS_PAGES = 10000
+API_UA = "WorldLiveCamerasDatabase/1.5"
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
 
-# Public Queensland developer key documented by Queensland TMR.
-# It is subject to the government's shared request limit.
+TIMEOUT = 30
+MAX_API_SIZE = 32 * 1024 * 1024
+IMAGE_READ_SIZE = 65536
+IMAGE_WORKERS = 8
+IMAGE_RETRIES = 2
+MIN_REPLACEMENT_RATIO = 0.50
+MAX_ARCGIS_PAGES = 100
+
 QLD_PUBLIC_API_KEY = "3e83add325cbb69ac4d8e5bf433d770b"
 
 NSW_API = "https://api.transport.nsw.gov.au/v1/live/cameras"
@@ -55,13 +54,11 @@ SOURCES = {
     "nsw": {
         "prefix": "nsw_",
         "provider": "Transport for NSW",
-        "source_url": NSW_API,
         "fallback_url": NSW_ARCGIS,
     },
     "qld": {
         "prefix": "qld_",
         "provider": "Queensland Department of Transport and Main Roads",
-        "source_url": QLD_API,
         "fallback_url": QLD_ARCGIS,
     },
 }
@@ -78,6 +75,13 @@ def clean(value, default=""):
     return value or default
 
 
+def first_value(*values):
+    for value in values:
+        if value is not None and str(value).strip():
+            return value
+    return None
+
+
 def safe_id(value):
     return re.sub(
         r"[^A-Za-z0-9_.-]+",
@@ -88,6 +92,8 @@ def safe_id(value):
 
 def as_float(value):
     try:
+        if value is None:
+            return None
         return float(value)
     except (TypeError, ValueError):
         return None
@@ -103,6 +109,7 @@ def valid_coordinates(lat, lon):
 
 
 def public_url(url, schemes=("https",)):
+    """Reject non-public hosts before making outbound requests."""
     try:
         parsed = urlparse(url)
 
@@ -114,8 +121,9 @@ def public_url(url, schemes=("https",)):
 
         host = parsed.hostname.lower()
 
-        if host == "localhost" or host.endswith(
-            (".localhost", ".local")
+        if (
+            host == "localhost"
+            or host.endswith((".localhost", ".local"))
         ):
             return False
 
@@ -147,7 +155,7 @@ def fetch_json(url, headers=None):
         raise ValueError("Rejected non-public HTTPS API URL")
 
     request_headers = {
-        "User-Agent": UA,
+        "User-Agent": API_UA,
         "Accept": "application/geo+json,application/json",
         "Cache-Control": "no-cache",
     }
@@ -161,22 +169,19 @@ def fetch_json(url, headers=None):
         if not public_url(response.geturl()):
             raise ValueError("API redirected to a non-public URL")
 
-        body = response.read(MAX_API + 1)
+        body = response.read(MAX_API_SIZE + 1)
 
-    if len(body) > MAX_API:
+    if len(body) > MAX_API_SIZE:
         raise ValueError("API response exceeded size limit")
 
-    data = json.loads(body.decode("utf-8-sig"))
+    payload = json.loads(body.decode("utf-8-sig"))
 
-    if isinstance(data, dict) and data.get("error"):
-        error = data["error"]
-        if isinstance(error, dict):
-            message = clean(error.get("message"), "Unknown API error")
-        else:
-            message = clean(error, "Unknown API error")
-        raise ValueError(message)
+    if isinstance(payload, dict) and payload.get("error"):
+        raise ValueError(
+            clean(payload.get("error"), "Unknown API error")
+        )
 
-    return data
+    return payload
 
 
 def image_magic(body):
@@ -192,64 +197,106 @@ def image_magic(body):
 
 
 def image_is_live(url):
+    """
+    Check the beginning of an image.
+
+    NSW image servers may return an HTML placeholder to generic
+    HTTP clients. Use a normal browser User-Agent and Referer.
+    Read only the first 64 KB because some servers ignore Range.
+    """
     if not public_url(url, ("http", "https")):
         return False
 
-    request = Request(
-        url,
-        headers={
-            "User-Agent": UA,
-            "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
-            "Range": "bytes=0-65535",
-            "Cache-Control": "no-cache",
-        }
-    )
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
 
-    try:
-        with urlopen(request, timeout=TIMEOUT) as response:
-            if not public_url(
-                response.geturl(),
-                ("http", "https")
-            ):
-                return False
+    headers = {
+        "User-Agent": BROWSER_UA,
+        "Accept": (
+            "image/avif,image/webp,image/apng,"
+            "image/svg+xml,image/*,*/*;q=0.8"
+        ),
+        "Accept-Language": "en-AU,en;q=0.9",
+        "Referer": "https://www.livetraffic.com/",
+        "Range": "bytes=0-65535",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+    }
 
-            body = response.read(MAX_IMAGE + 1)
-
-            if not body or len(body) > MAX_IMAGE:
-                return False
-
-            content_type = clean(
-                response.headers.get("Content-Type")
-            ).lower()
-
-            if any(
-                item in content_type
-                for item in (
-                    "text/html",
-                    "application/json",
-                    "text/xml",
-                    "application/xml",
-                )
-            ):
-                return False
-
-            return image_magic(body)
-
-    except (
-        HTTPError,
-        URLError,
-        TimeoutError,
-        OSError,
-        ValueError,
+    # The NSW image service is particularly sensitive to client headers.
+    if (
+        host.endswith("transport.nsw.gov.au")
+        or host.endswith("rms.nsw.gov.au")
+        or host.endswith("livettraffic.com")
+        or host.endswith("livetraffic.com")
     ):
-        return False
+        headers["User-Agent"] = BROWSER_UA
+
+    for attempt in range(IMAGE_RETRIES + 1):
+        try:
+            request = Request(url, headers=headers)
+
+            with urlopen(request, timeout=TIMEOUT) as response:
+                final_url = response.geturl()
+
+                if not public_url(
+                    final_url,
+                    ("http", "https")
+                ):
+                    return False
+
+                content_type = clean(
+                    response.headers.get("Content-Type")
+                ).lower()
+
+                if any(
+                    item in content_type
+                    for item in (
+                        "text/html",
+                        "application/json",
+                        "text/xml",
+                        "application/xml",
+                    )
+                ):
+                    return False
+
+                # Do not reject a valid image just because the server
+                # ignored Range and the complete image is larger.
+                body = response.read(IMAGE_READ_SIZE)
+
+                if image_magic(body):
+                    return True
+
+                # NSW documentation specifies JPEG images.
+                if (
+                    "image/jpeg" in content_type
+                    and body.startswith(b"\xff\xd8")
+                ):
+                    return True
+
+                return False
+
+        except (
+            HTTPError,
+            URLError,
+            TimeoutError,
+            OSError,
+            ValueError,
+        ):
+            if attempt < IMAGE_RETRIES:
+                time.sleep(1.5 * (attempt + 1))
+
+    return False
 
 
 def extract_coordinates(feature):
     geometry = feature.get("geometry") or {}
     coordinates = geometry.get("coordinates") or []
 
-    if len(coordinates) >= 2:
+    if (
+        isinstance(coordinates, (list, tuple))
+        and len(coordinates) >= 2
+    ):
         lon = as_float(coordinates[0])
         lat = as_float(coordinates[1])
 
@@ -258,17 +305,17 @@ def extract_coordinates(feature):
 
     props = feature.get("properties") or {}
 
-    lat = as_float(
-        props.get("latitude")
-        or props.get("LATITUDE")
-        or props.get("lat")
-    )
+    lat = as_float(first_value(
+        props.get("latitude"),
+        props.get("LATITUDE"),
+        props.get("lat"),
+    ))
 
-    lon = as_float(
-        props.get("longitude")
-        or props.get("LONGITUDE")
-        or props.get("lon")
-    )
+    lon = as_float(first_value(
+        props.get("longitude"),
+        props.get("LONGITUDE"),
+        props.get("lon"),
+    ))
 
     if valid_coordinates(lat, lon):
         return lat, lon
@@ -285,58 +332,58 @@ def make_camera(source, feature, source_url):
     props = feature.get("properties") or {}
 
     if source == "nsw":
-        camera_id = (
-            props.get("id")
-            or feature.get("id")
-            or props.get("objectid")
-            or props.get("OBJECTID")
+        camera_id = first_value(
+            props.get("id"),
+            feature.get("id"),
+            props.get("objectid"),
+            props.get("OBJECTID"),
         )
 
-        name = (
-            props.get("title")
-            or props.get("view")
-            or props.get("description")
+        name = first_value(
+            props.get("title"),
+            props.get("view"),
+            props.get("description"),
         )
 
-        city = (
-            props.get("region")
-            or props.get("suburb")
-            or "New South Wales"
+        city = first_value(
+            props.get("suburb"),
+            props.get("region"),
+            "New South Wales",
         )
 
-        image_url = (
-            props.get("href")
-            or props.get("image_url")
-            or props.get("imageUrl")
+        image_url = first_value(
+            props.get("href"),
+            props.get("image_url"),
+            props.get("imageUrl"),
         )
 
     else:
-        camera_id = (
-            props.get("id")
-            or props.get("camera_id")
-            or props.get("CAMERA_ID")
-            or props.get("objectid")
-            or props.get("OBJECTID")
-            or feature.get("id")
+        camera_id = first_value(
+            props.get("id"),
+            props.get("camera_id"),
+            props.get("CAMERA_ID"),
+            props.get("objectid"),
+            props.get("OBJECTID"),
+            feature.get("id"),
         )
 
-        name = (
-            props.get("description")
-            or props.get("title")
-            or props.get("name")
+        name = first_value(
+            props.get("description"),
+            props.get("title"),
+            props.get("name"),
         )
 
-        city = (
-            props.get("locality")
-            or props.get("district")
-            or props.get("suburb")
-            or "Queensland"
+        city = first_value(
+            props.get("locality"),
+            props.get("district"),
+            props.get("suburb"),
+            "Queensland",
         )
 
-        image_url = (
-            props.get("image_url")
-            or props.get("imageUrl")
-            or props.get("href")
+        image_url = first_value(
+            props.get("image_url"),
+            props.get("imageUrl"),
+            props.get("href"),
         )
 
     camera_id = safe_id(camera_id)
@@ -349,9 +396,6 @@ def make_camera(source, feature, source_url):
     if not camera_id or not image_url:
         return None
 
-    if not name:
-        name = f"{source.upper()} Camera {camera_id}"
-
     if not valid_coordinates(lat, lon):
         return None
 
@@ -359,6 +403,9 @@ def make_camera(source, feature, source_url):
 
     if parsed.scheme.lower() not in ("http", "https"):
         return None
+
+    if not name:
+        name = f"{source.upper()} Camera {camera_id}"
 
     return {
         "id": cfg["prefix"] + camera_id,
@@ -401,16 +448,16 @@ def validate_candidates(candidates, source):
     )
 
     def check(camera):
-        return camera if image_is_live(camera["streamUrl"]) else None
+        if image_is_live(camera["streamUrl"]):
+            return camera
+        return None
 
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=IMAGE_WORKERS
     ) as executor:
-        validated = [
-            camera
-            for camera in executor.map(check, unique)
-            if camera
-        ]
+        results = list(executor.map(check, unique))
+
+    validated = [item for item in results if item]
 
     log(
         f"{source.upper()}: "
@@ -436,7 +483,7 @@ def collect_nsw_api():
     )
 
     features = (
-        payload.get("features", [])
+        payload.get("features")
         if isinstance(payload, dict)
         else None
     )
@@ -444,12 +491,12 @@ def collect_nsw_api():
     if not isinstance(features, list):
         raise ValueError("NSW API returned no GeoJSON features")
 
+    log(f"NSW API: received {len(features)} records")
+
     candidates = [
         make_camera("nsw", feature, NSW_API)
         for feature in features
     ]
-
-    log(f"NSW API: received {len(features)} records")
 
     return validate_candidates(candidates, "nsw")
 
@@ -462,20 +509,22 @@ def collect_qld_api():
     payload = fetch_json(url)
 
     features = (
-        payload.get("features", [])
+        payload.get("features")
         if isinstance(payload, dict)
         else None
     )
 
     if not isinstance(features, list):
-        raise ValueError("Queensland API returned no GeoJSON features")
+        raise ValueError(
+            "Queensland API returned no GeoJSON features"
+        )
+
+    log(f"QLD API: received {len(features)} records")
 
     candidates = [
         make_camera("qld", feature, QLD_API)
         for feature in features
     ]
-
-    log(f"QLD API: received {len(features)} records")
 
     return validate_candidates(candidates, "qld")
 
@@ -502,7 +551,7 @@ def collect_arcgis(source):
         payload = fetch_json(url)
 
         features = (
-            payload.get("features", [])
+            payload.get("features")
             if isinstance(payload, dict)
             else None
         )
@@ -521,7 +570,6 @@ def collect_arcgis(source):
                 feature,
                 cfg["fallback_url"]
             )
-
             if camera:
                 candidates.append(camera)
 
@@ -545,35 +593,47 @@ def collect_arcgis(source):
 
 
 def collect_source(source):
-    if source == "nsw":
-        primary = collect_nsw_api()
-    else:
-        primary = collect_qld_api()
-
-    if primary:
-        log(
-            f"{source.upper()}: primary API succeeded "
-            f"with {len(primary)} cameras"
-        )
-        return primary
-
-    log(
-        f"{source.upper()}: primary API returned no validated cameras; "
-        "trying ArcGIS fallback"
+    collector = (
+        collect_nsw_api
+        if source == "nsw"
+        else collect_qld_api
     )
+
+    try:
+        primary = collector()
+
+        if primary:
+            log(
+                f"{source.upper()}: primary API succeeded "
+                f"with {len(primary)} cameras"
+            )
+            return primary
+
+        log(
+            f"{source.upper()}: primary API returned "
+            "zero validated cameras"
+        )
+
+    except Exception as exc:
+        log(
+            f"{source.upper()}: primary API failed: "
+            f"{str(exc)[:250]}"
+        )
+
+    log(f"{source.upper()}: trying ArcGIS fallback")
 
     fallback = collect_arcgis(source)
 
     if fallback:
         log(
             f"{source.upper()}: ArcGIS fallback found "
-            f"{len(fallback)} cameras"
+            f"{len(fallback)} working cameras"
         )
         return fallback
 
     raise RuntimeError(
-        f"{source.upper()}: primary API and fallback "
-        "returned no working cameras"
+        f"{source.upper()}: primary API and ArcGIS "
+        "fallback returned no working cameras"
     )
 
 
@@ -626,7 +686,7 @@ def main():
 
         if not found:
             log(
-                f"{source.upper()}: zero working cameras; "
+                f"{source.upper()}: no working cameras; "
                 "existing records preserved"
             )
             continue
@@ -698,9 +758,20 @@ def main():
         if clean(camera.get("country")).casefold() == "australia"
     )
 
+    nsw_count = sum(
+        1 for camera in cameras
+        if clean(camera.get("id")).startswith("nsw_")
+    )
+
+    qld_count = sum(
+        1 for camera in cameras
+        if clean(camera.get("id")).startswith("qld_")
+    )
+
     log(
         f"Database saved: {len(cameras)} total cameras; "
         f"Australia: {australia_count}; "
+        f"NSW: {nsw_count}; QLD: {qld_count}; "
         f"updated sources: {', '.join(updated_sources) or 'none'}"
     )
 
