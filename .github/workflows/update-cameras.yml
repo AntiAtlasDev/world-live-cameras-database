@@ -49,6 +49,12 @@ jobs:
         run: |
           python scripts/collect_australia.py
 
+      - name: Collect German cameras
+        id: collect-germany
+        continue-on-error: true
+        run: |
+          python scripts/collect_germany.py
+
       - name: Validate camera database
         run: |
           python -m json.tool data/cameras.json > /dev/null
@@ -68,9 +74,18 @@ jobs:
             git push
           fi
 
-      - name: Report Australia collection failure
-        if: steps.collect-australia.outcome == 'failure'
+      - name: Report collection failures
+        if: steps.collect-australia.outcome == 'failure' || steps.collect-germany.outcome == 'failure'
         run: |
-          echo "WARNING: Australian camera collection failed."
-          echo "The main camera database was committed if changes were available."
+          echo "WARNING: One or more country collectors failed."
+
+          if [ "${{ steps.collect-australia.outcome }}" = "failure" ]; then
+            echo "Australian camera collection failed."
+          fi
+
+          if [ "${{ steps.collect-germany.outcome }}" = "failure" ]; then
+            echo "German camera collection failed."
+          fi
+
+          echo "The database was validated and committed if changes were available."
           exit 1
