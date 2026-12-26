@@ -11,6 +11,7 @@ import socket
 import time
 
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
@@ -150,7 +151,14 @@ def public_url(url, schemes=("https",)):
         return False
 
 
-def fetch_json(url, headers=None):
+def fetch_json(url, headers=None, retries=0):
+    """
+    Fetch JSON safely, with optional retries for temporary errors.
+
+    Retries are opt-in so existing NSW and ArcGIS request behaviour
+    remains unchanged. Queensland uses a small retry budget for
+    HTTP 429 and temporary server/network failures.
+    """
     if not public_url(url):
         raise ValueError("Rejected non-public HTTPS API URL")
 
@@ -165,23 +173,110 @@ def fetch_json(url, headers=None):
 
     request = Request(url, headers=request_headers)
 
-    with urlopen(request, timeout=TIMEOUT) as response:
-        if not public_url(response.geturl()):
-            raise ValueError("API redirected to a non-public URL")
+    for attempt in range(retries + 1):
+        try:
+            with urlopen(request, timeout=TIMEOUT) as response:
+                if not public_url(response.geturl()):
+                    raise ValueError(
+                        "API redirected to a non-public URL"
+                    )
 
-        body = response.read(MAX_API_SIZE + 1)
+                body = response.read(MAX_API_SIZE + 1)
 
-    if len(body) > MAX_API_SIZE:
-        raise ValueError("API response exceeded size limit")
+            if len(body) > MAX_API_SIZE:
+                raise ValueError(
+                    "API response exceeded size limit"
+                )
 
-    payload = json.loads(body.decode("utf-8-sig"))
+            payload = json.loads(body.decode("utf-8-sig"))
 
-    if isinstance(payload, dict) and payload.get("error"):
-        raise ValueError(
-            clean(payload.get("error"), "Unknown API error")
-        )
+            if isinstance(payload, dict) and payload.get("error"):
+                raise ValueError(
+                    clean(payload.get("error"), "Unknown API error")
+                )
 
-    return payload
+            return payload
+
+        except HTTPError as exc:
+            retryable = exc.code in (429, 500, 502, 503, 504)
+
+            if not retryable or attempt >= retries:
+                raise
+
+            retry_after = clean(
+                exc.headers.get("Retry-After")
+                if exc.headers else ""
+            )
+
+            delay = None
+
+            if retry_after:
+                try:
+                    delay = max(0.0, float(retry_after))
+                except ValueError:
+                    try:
+                        retry_date = parsedate_to_datetime(
+                            retry_after
+                        )
+
+                        if retry_date.tzinfo is None:
+                            retry_date = retry_date.replace(
+                                tzinfo=timezone.utc
+                            )
+
+                        delay = max(
+                            0.0,
+                            (
+                                retry_date
+                                - datetime.now(timezone.utc)
+                            ).total_seconds()
+                        )
+
+                    except (
+                        TypeError,
+                        ValueError,
+                        OverflowError
+                    ):
+                        delay = None
+
+            if delay is None:
+                delay = min(
+                    5.0 * (2 ** attempt),
+                    30.0
+                )
+
+            # Avoid an unexpectedly long pause from a malformed header.
+            delay = min(delay, 60.0)
+
+            log(
+                f"API HTTP {exc.code}; retry "
+                f"{attempt + 1}/{retries} in {delay:.1f}s"
+            )
+
+            exc.close()
+            time.sleep(delay)
+
+        except (
+            URLError,
+            TimeoutError,
+            OSError
+        ) as exc:
+            if attempt >= retries:
+                raise
+
+            delay = min(
+                5.0 * (2 ** attempt),
+                30.0
+            )
+
+            log(
+                f"API connection error ({str(exc)[:120]}); retry "
+                f"{attempt + 1}/{retries} in {delay:.1f}s"
+            )
+
+            time.sleep(delay)
+
+    raise RuntimeError("API request failed after retry limit")
 
 
 def image_magic(body):
@@ -506,7 +601,8 @@ def collect_qld_api():
         "apikey": QLD_PUBLIC_API_KEY
     })
 
-    payload = fetch_json(url)
+    # Queensland's public API can temporarily rate-limit requests.
+    payload = fetch_json(url, retries=3)
 
     features = (
         payload.get("features")
