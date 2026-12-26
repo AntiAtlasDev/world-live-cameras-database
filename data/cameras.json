@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-26T13:14:58.777794+00:00",
-  "cameraCount": 7702,
+  "generatedAt": "2026-12-26T14:32:20.462060+00:00",
+  "cameraCount": 7700,
   "cameras": [
     {
       "id": "qld_54",
@@ -28745,6 +28745,20 @@
       "imageUpdateIntervalMinutes": 2
     },
     {
+      "id": "japan_roads_1425",
+      "name": "国道3号",
+      "country": "Japan",
+      "city": "Japan",
+      "category": "Traffic",
+      "streamUrl": "http://www.qsr.mlit.go.jp/kakoku/cctvimg/R3_347k980.jpg",
+      "latitude": 31.752362000000073,
+      "longitude": 130.29716400000007,
+      "streamType": "IMAGE",
+      "attribution": "Japan CCD Camera ViewMap",
+      "sourceUrl": "https://services.arcgis.com/wlVTGRSYTzAbjjiC/ArcGIS/rest/services/CCD_Camera_ViewMap/FeatureServer/1",
+      "imageUpdateIntervalMinutes": 2
+    },
+    {
       "id": "japan_roads_729",
       "name": "国道41号",
       "country": "Japan",
@@ -35465,20 +35479,6 @@
       "imageUpdateIntervalMinutes": 2
     },
     {
-      "id": "japan_rivers_1560",
-      "name": "山国川",
-      "country": "Japan",
-      "city": "Japan",
-      "category": "River",
-      "streamUrl": "http://www.qsr.mlit.go.jp/yamakuni/mobile/cctv/cam5_l.jpg",
-      "latitude": 33.61590660000007,
-      "longitude": 131.18236820000004,
-      "streamType": "IMAGE",
-      "attribution": "Japan CCD Camera ViewMap",
-      "sourceUrl": "https://services.arcgis.com/wlVTGRSYTzAbjjiC/ArcGIS/rest/services/CCD_Camera_ViewMap/FeatureServer/2",
-      "imageUpdateIntervalMinutes": 2
-    },
-    {
       "id": "japan_rivers_1562",
       "name": "山国川",
       "country": "Japan",
@@ -35493,20 +35493,6 @@
       "imageUpdateIntervalMinutes": 2
     },
     {
-      "id": "japan_rivers_1563",
-      "name": "山国川",
-      "country": "Japan",
-      "city": "Japan",
-      "category": "River",
-      "streamUrl": "http://www.qsr.mlit.go.jp/yamakuni/mobile/cctv/cam2_l.jpg",
-      "latitude": 33.49260800000008,
-      "longitude": 131.16917110000009,
-      "streamType": "IMAGE",
-      "attribution": "Japan CCD Camera ViewMap",
-      "sourceUrl": "https://services.arcgis.com/wlVTGRSYTzAbjjiC/ArcGIS/rest/services/CCD_Camera_ViewMap/FeatureServer/2",
-      "imageUpdateIntervalMinutes": 2
-    },
-    {
       "id": "japan_rivers_1564",
       "name": "山国川",
       "country": "Japan",
@@ -35515,20 +35501,6 @@
       "streamUrl": "http://www.qsr.mlit.go.jp/yamakuni/mobile/cctv/cam4_l.jpg",
       "latitude": 33.446709600000105,
       "longitude": 131.11647790000006,
-      "streamType": "IMAGE",
-      "attribution": "Japan CCD Camera ViewMap",
-      "sourceUrl": "https://services.arcgis.com/wlVTGRSYTzAbjjiC/ArcGIS/rest/services/CCD_Camera_ViewMap/FeatureServer/2",
-      "imageUpdateIntervalMinutes": 2
-    },
-    {
-      "id": "japan_rivers_1565",
-      "name": "山国川",
-      "country": "Japan",
-      "city": "Japan",
-      "category": "River",
-      "streamUrl": "http://www.qsr.mlit.go.jp/yamakuni/mobile/cctv/cam8_l.jpg",
-      "latitude": 33.44314210000005,
-      "longitude": 131.12572090000003,
       "streamType": "IMAGE",
       "attribution": "Japan CCD Camera ViewMap",
       "sourceUrl": "https://services.arcgis.com/wlVTGRSYTzAbjjiC/ArcGIS/rest/services/CCD_Camera_ViewMap/FeatureServer/2",
