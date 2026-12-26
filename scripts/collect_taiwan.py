@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import socket
 import tempfile
 import time
 import xml.etree.ElementTree as ET
@@ -29,21 +30,29 @@ COUNTRY = "Taiwan"
 PROVIDER = "Freeway Bureau, Ministry of Transportation and Communications"
 SOURCE_URL = "https://data.gov.tw/dataset/37665"
 
-TIMEOUT = 20
+# Network settings
+TIMEOUT = 35
+CAMERA_TIMEOUT = 15
+MAX_RETRIES = 4
+RETRY_BASE_DELAY = 4
+
 MAX_XML_SIZE = 32 * 1024 * 1024
 IMAGE_WORKERS = 20
+
 MIN_CAMERAS = 5
 MIN_REPLACEMENT_RATIO = 0.50
 
 HEADERS = {
-    "User-Agent": "WorldLiveCamerasDatabase/1.0",
+    "User-Agent": "Mozilla/5.0 (compatible; WorldLiveCamerasDatabase/1.0)",
     "Accept": "application/xml,text/xml,*/*",
+    "Connection": "close",
 }
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [TAIWAN] %(levelname)s: %(message)s",
 )
+
 log = logging.getLogger("taiwan")
 
 
@@ -62,9 +71,12 @@ def clean(value, default=""):
 def number(value):
     try:
         result = float(value)
+
         if result != result or abs(result) == float("inf"):
             return None
+
         return result
+
     except (TypeError, ValueError):
         return None
 
@@ -82,6 +94,7 @@ def allowed_host(url):
             host == "freeway.gov.tw"
             or host.endswith(".freeway.gov.tw")
         )
+
     except Exception:
         return False
 
@@ -92,51 +105,102 @@ def fetch_catalog():
 
     last_error = None
 
-    for attempt in range(5):
+    for attempt in range(MAX_RETRIES):
+
         try:
+            log.info(
+                "Downloading Taiwan catalog (attempt %s/%s)",
+                attempt + 1,
+                MAX_RETRIES,
+            )
+
             request = Request(
                 CATALOG_URL,
                 headers=HEADERS,
             )
 
-            with urlopen(request, timeout=TIMEOUT) as response:
+            with urlopen(
+                request,
+                timeout=TIMEOUT,
+            ) as response:
+
                 if not allowed_host(response.geturl()):
                     raise RuntimeError(
-                        "Catalog redirected outside the official domain"
+                        "Catalog redirected outside official domain"
                     )
 
                 body = response.read(MAX_XML_SIZE + 1)
 
+            if not body:
+                raise RuntimeError("Empty Taiwan catalog")
+
             if len(body) > MAX_XML_SIZE:
-                raise RuntimeError("Catalog exceeded size limit")
+                raise RuntimeError(
+                    "Catalog exceeded maximum allowed size"
+                )
 
             root = ET.fromstring(body)
 
-            log.info("Downloaded Taiwan CCTV catalog")
+            log.info(
+                "Taiwan catalog downloaded successfully (%s bytes)",
+                len(body),
+            )
+
             return root
 
+        except HTTPError as exc:
+
+            last_error = exc
+
+            # Permanent HTTP errors should not be retried.
+            if exc.code in (400, 401, 403, 404, 410):
+                log.error(
+                    "Permanent catalog HTTP error: %s",
+                    exc.code,
+                )
+                raise
+
+            log.warning(
+                "Catalog HTTP error on attempt %s/%s: %s",
+                attempt + 1,
+                MAX_RETRIES,
+                exc,
+            )
+
         except (
-            HTTPError,
             URLError,
             TimeoutError,
+            socket.timeout,
+            ConnectionError,
             OSError,
             ET.ParseError,
             RuntimeError,
         ) as exc:
+
             last_error = exc
 
             log.warning(
-                "Catalog attempt %s/5 failed: %s",
+                "Catalog attempt %s/%s failed: %s",
                 attempt + 1,
+                MAX_RETRIES,
                 str(exc)[:180],
             )
 
-            if attempt < 4:
-                time.sleep(2 ** attempt)
+        if attempt < MAX_RETRIES - 1:
+
+            delay = RETRY_BASE_DELAY * (2 ** attempt)
+
+            log.info(
+                "Retrying Taiwan catalog in %s seconds",
+                delay,
+            )
+
+            time.sleep(delay)
 
     raise RuntimeError(
-        "Taiwan catalog unavailable after 5 attempts: {}".format(
-            last_error
+        "Taiwan catalog unavailable after {} attempts: {}".format(
+            MAX_RETRIES,
+            last_error,
         )
     )
 
@@ -145,6 +209,7 @@ def extract_fields(element):
     fields = {}
 
     for child in element.iter():
+
         key = local_name(child.tag)
 
         if child.text and key not in fields:
@@ -155,7 +220,9 @@ def extract_fields(element):
 
 def find_field(fields, *names):
     for name in names:
+
         value = fields.get(name.lower())
+
         if value:
             return value.strip()
 
@@ -167,6 +234,7 @@ def extract_candidates(root):
     seen_ids = set()
 
     for element in root.iter():
+
         fields = extract_fields(element)
 
         camera_id = find_field(
@@ -229,11 +297,14 @@ def extract_candidates(root):
         )
 
         location = " ".join(
-            item for item in [road, direction, mile]
+            item
+            for item in [road, direction, mile]
             if item
         )
 
-        name = location or ("Taiwan Freeway Camera " + camera_id)
+        name = location or (
+            "Taiwan Freeway Camera " + camera_id
+        )
 
         candidates.append({
             "source_id": camera_id,
@@ -255,6 +326,7 @@ def validate_camera(candidate):
         return None
 
     headers = dict(HEADERS)
+
     headers.update({
         "Range": "bytes=0-8191",
         "Accept-Encoding": "identity",
@@ -262,9 +334,17 @@ def validate_camera(candidate):
     })
 
     try:
-        request = Request(url, headers=headers)
 
-        with urlopen(request, timeout=TIMEOUT) as response:
+        request = Request(
+            url,
+            headers=headers,
+        )
+
+        with urlopen(
+            request,
+            timeout=CAMERA_TIMEOUT,
+        ) as response:
+
             if not allowed_host(response.geturl()):
                 return None
 
@@ -279,6 +359,7 @@ def validate_camera(candidate):
 
         # HLS playlist.
         if b"#EXTM3U" in body[:2048]:
+
             stream_type = "HLS"
             interval = None
 
@@ -290,10 +371,12 @@ def validate_camera(candidate):
                 or "image/" in content_type
             )
         ):
+
             stream_type = "IMAGE"
             interval = 1
 
         else:
+
             # Exclude MJPEG, HTML error pages and unsupported formats.
             return None
 
@@ -320,19 +403,24 @@ def validate_camera(candidate):
         HTTPError,
         URLError,
         TimeoutError,
+        socket.timeout,
         OSError,
         ValueError,
     ) as exc:
+
         log.debug(
             "Camera rejected %s: %s",
             candidate["source_id"],
             str(exc)[:120],
         )
+
         return None
 
 
 def collect_verified():
+
     root = fetch_catalog()
+
     candidates = extract_candidates(root)
 
     log.info(
@@ -348,11 +436,19 @@ def collect_verified():
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=IMAGE_WORKERS
     ) as executor:
+
         results = list(
-            executor.map(validate_camera, candidates)
+            executor.map(
+                validate_camera,
+                candidates,
+            )
         )
 
-    verified = [item for item in results if item]
+    verified = [
+        item
+        for item in results
+        if item
+    ]
 
     log.info(
         "Verified Taiwan cameras: %s / %s",
@@ -364,16 +460,21 @@ def collect_verified():
 
 
 def load_database():
+
     if not DB_PATH.exists():
         raise FileNotFoundError(str(DB_PATH))
 
-    with DB_PATH.open(encoding="utf-8") as handle:
+    with DB_PATH.open(
+        encoding="utf-8"
+    ) as handle:
+
         data = json.load(handle)
 
     if (
         not isinstance(data, dict)
         or not isinstance(data.get("cameras"), list)
     ):
+
         raise ValueError(
             "Invalid cameras.json; refusing to overwrite"
         )
@@ -382,6 +483,7 @@ def load_database():
 
 
 def save_database(data):
+
     fd, temp_path = tempfile.mkstemp(
         prefix="cameras_",
         suffix=".json",
@@ -389,34 +491,45 @@ def save_database(data):
     )
 
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+
+        with os.fdopen(
+            fd,
+            "w",
+            encoding="utf-8",
+        ) as handle:
+
             json.dump(
                 data,
                 handle,
                 ensure_ascii=False,
                 indent=2,
             )
+
             handle.write("\n")
 
-        os.replace(temp_path, DB_PATH)
+        os.replace(
+            temp_path,
+            DB_PATH,
+        )
 
     except Exception:
+
         try:
             os.unlink(temp_path)
+
         except OSError:
             pass
+
         raise
 
 
-def main():
-    log.info("Starting Taiwan camera collection")
-
-    database = load_database()
-    verified = collect_verified()
+def update_database(database, verified):
 
     if len(verified) < MIN_CAMERAS:
+
         raise RuntimeError(
-            "Only {} cameras verified. Existing records preserved.".format(
+            "Only {} cameras verified. "
+            "Existing records preserved.".format(
                 len(verified)
             )
         )
@@ -436,6 +549,7 @@ def main():
         old_count
         and len(verified) < old_count * MIN_REPLACEMENT_RATIO
     ):
+
         raise RuntimeError(
             "Replacement safety check failed. "
             "Existing Taiwan records preserved."
@@ -465,6 +579,7 @@ def main():
     additions = []
 
     for camera in verified:
+
         if camera["id"] in used_ids:
             continue
 
@@ -474,16 +589,22 @@ def main():
             continue
 
         additions.append(camera)
+
         used_ids.add(camera["id"])
         used_urls.add(url)
 
     if not additions:
+
         raise RuntimeError(
             "No new Taiwan cameras after duplicate checks"
         )
 
     database["cameras"] = retained + additions
-    database["cameraCount"] = len(database["cameras"])
+
+    database["cameraCount"] = len(
+        database["cameras"]
+    )
+
     database["generatedAt"] = datetime.now(
         timezone.utc
     ).isoformat()
@@ -501,11 +622,67 @@ def main():
     )
 
 
-if __name__ == "__main__":
+def main():
+
+    log.info("Starting Taiwan camera collection")
+
+    # Database must be valid before any update.
+    database = load_database()
+
     try:
-        main()
-    except Exception:
-        log.exception(
-            "Taiwan collection failed; existing records were preserved"
+
+        verified = collect_verified()
+
+    except Exception as exc:
+
+        # Important:
+        # A temporary Taiwan source failure must not
+        # stop the complete multi-country workflow.
+        #
+        # No database changes are made here.
+
+        log.warning(
+            "SKIPPING TAIWAN: collection unavailable: %s",
+            str(exc)[:250],
         )
+
+        log.warning(
+            "Existing Taiwan records remain unchanged."
+        )
+
+        return
+
+    try:
+
+        update_database(
+            database,
+            verified,
+        )
+
+    except Exception as exc:
+
+        log.warning(
+            "Taiwan database update skipped: %s",
+            str(exc)[:250],
+        )
+
+        log.warning(
+            "Existing Taiwan records remain unchanged."
+        )
+
+        return
+
+
+if __name__ == "__main__":
+
+    try:
+
+        main()
+
+    except Exception:
+
+        log.exception(
+            "Taiwan script encountered a database or configuration error"
+        )
+
         raise
