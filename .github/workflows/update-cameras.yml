@@ -84,7 +84,7 @@ jobs:
           python -m json.tool data/cameras.json > /dev/null
           echo "Camera database JSON is valid."
 
-      - name: Commit updated database
+      - name: Commit and push updated database
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -93,10 +93,39 @@ jobs:
 
           if git diff --cached --quiet; then
             echo "No camera database changes."
-          else
-            git commit -m "Update live camera database"
-            git push
+            exit 0
           fi
+
+          git commit -m "Update live camera database"
+
+          for attempt in 1 2 3; do
+            echo "Push attempt $attempt of 3"
+
+            git fetch origin main
+
+            if ! git rebase origin/main; then
+              echo "::error::Rebase conflict detected."
+              echo "Remote changes were preserved."
+              echo "Manual reconciliation is required."
+              git rebase --abort || true
+              exit 1
+            fi
+
+            if git push origin HEAD:main; then
+              echo "Camera database pushed successfully."
+              exit 0
+            fi
+
+            echo "Push failed. Checking for newer remote commits."
+
+            if [ "$attempt" -lt 3 ]; then
+              sleep 5
+            fi
+          done
+
+          echo "::error::Push failed after 3 attempts."
+          echo "No force push was performed."
+          exit 1
 
       - name: Report collection failures
         if: steps.collect-australia.outcome == 'failure' || steps.collect-germany.outcome == 'failure' || steps.collect-finland.outcome == 'failure' || steps.collect-spain.outcome == 'failure' || steps.collect-ireland.outcome == 'failure' || steps.collect-norway.outcome == 'failure'
