@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 """Collect verified Irish TII traffic-camera snapshots from the public CARS GraphQL API.
 
@@ -9,8 +10,11 @@ import concurrent.futures
 import json
 import logging
 import os
+import random
 import re
 import tempfile
+import time
+
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -25,11 +29,27 @@ IMAGE_HOST = "irecam.carsprogram.org"
 PREFIX = "ie_tii_"
 ATTRIBUTION = "Transport Infrastructure Ireland (TII), CC BY 4.0"
 SOURCE_URL = "https://traffic.tii.ie/"
+
 TIMEOUT = 25
 MAX_API_SIZE = 32 * 1024 * 1024
 IMAGE_READ_SIZE = 65536
 IMAGE_WORKERS = 20
 MIN_REPLACEMENT_RATIO = 0.50
+
+# GraphQL retry settings.
+API_MAX_ATTEMPTS = 5
+API_RETRY_BASE_SECONDS = 3
+API_RETRY_MAX_SECONDS = 30
+
+RETRYABLE_HTTP_CODES = {
+    408,
+    425,
+    429,
+    500,
+    502,
+    503,
+    504,
+}
 
 GRAPHQL_QUERY = """
 query MapFeatures($input: MapFeaturesArgs!, $plowType: String) {
@@ -65,24 +85,32 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [IRELAND] %(levelname)s: %(message)s",
 )
+
 log = logging.getLogger("ireland")
 
 
 def clean(value, fallback=""):
     if value is None:
         return fallback
+
     value = re.sub(r"\s+", " ", str(value)).strip()
     return value or fallback
 
 
 def safe_id(value):
-    value = re.sub(r"[^A-Za-z0-9_-]+", "_", str(value).strip())
+    value = re.sub(
+        r"[^A-Za-z0-9_-]+",
+        "_",
+        str(value).strip(),
+    )
+
     return value.strip("_")[:120]
 
 
 def valid_image_url(value):
     try:
         parsed = urlparse(value)
+
         return (
             parsed.scheme.lower() == "https"
             and parsed.hostname == IMAGE_HOST
@@ -92,12 +120,57 @@ def valid_image_url(value):
             and not parsed.fragment
             and parsed.path.lower().endswith((".jpg", ".jpeg"))
         )
+
     except Exception:
         return False
 
 
-def fetch_catalog():
-    # CARS GraphQL accepts a JSON array of operations.
+def is_retryable_graphql_error(errors):
+    """Return True only for temporary server-side GraphQL errors."""
+
+    if not isinstance(errors, list) or not errors:
+        return False
+
+    for error in errors:
+        if not isinstance(error, dict):
+            return False
+
+        message = clean(error.get("message")).lower()
+
+        if not message:
+            return False
+
+        temporary_messages = (
+            "server error",
+            "internal server error",
+            "service unavailable",
+            "temporarily unavailable",
+            "upstream error",
+            "gateway timeout",
+            "bad gateway",
+            "timeout",
+            "timed out",
+        )
+
+        if not any(item in message for item in temporary_messages):
+            return False
+
+    return True
+
+
+def retry_delay(attempt):
+    delay = min(
+        API_RETRY_BASE_SECONDS * (2 ** (attempt - 1)),
+        API_RETRY_MAX_SECONDS,
+    )
+
+    # Small jitter avoids repeated synchronized requests.
+    return delay + random.uniform(0, 1)
+
+
+def fetch_catalog_once():
+    """Perform one TII GraphQL request."""
+
     payload = [{
         "query": GRAPHQL_QUERY,
         "operationName": "MapFeatures",
@@ -122,33 +195,153 @@ def fetch_catalog():
         headers=HEADERS,
         method="POST",
     )
+
     with urlopen(request, timeout=TIMEOUT) as response:
         final = urlparse(response.geturl())
-        if final.scheme != "https" or final.hostname != "traffic.tii.ie":
-            raise RuntimeError("TII API redirected to an unexpected host")
+
+        if (
+            final.scheme != "https"
+            or final.hostname != "traffic.tii.ie"
+        ):
+            raise RuntimeError(
+                "TII API redirected to an unexpected host"
+            )
+
         body = response.read(MAX_API_SIZE + 1)
 
     if len(body) > MAX_API_SIZE:
-        raise RuntimeError("TII API response exceeded size limit")
+        raise RuntimeError(
+            "TII API response exceeded size limit"
+        )
 
     result = json.loads(body.decode("utf-8-sig"))
+
     if not isinstance(result, list) or not result:
-        raise RuntimeError("Unexpected TII GraphQL response format")
+        raise RuntimeError(
+            "Unexpected TII GraphQL response format"
+        )
+
     operation = result[0]
+
     if not isinstance(operation, dict):
-        raise RuntimeError("Invalid TII GraphQL operation response")
+        raise RuntimeError(
+            "Invalid TII GraphQL operation response"
+        )
+
     if operation.get("errors"):
-        raise RuntimeError("TII GraphQL errors: {}".format(operation["errors"]))
+        errors = operation["errors"]
+
+        if is_retryable_graphql_error(errors):
+            raise TemporaryTIIError(
+                "TII temporary GraphQL error: {}".format(errors)
+            )
+
+        raise RuntimeError(
+            "TII GraphQL errors: {}".format(errors)
+        )
 
     data = operation.get("data") or {}
     map_result = data.get("mapFeaturesQuery") or {}
+
     if map_result.get("error"):
-        raise RuntimeError("TII map error: {}".format(map_result["error"]))
+        raise RuntimeError(
+            "TII map error: {}".format(map_result["error"])
+        )
 
     features = map_result.get("mapFeatures")
+
     if not isinstance(features, list):
-        raise RuntimeError("TII response has no mapFeatures array")
+        raise RuntimeError(
+            "TII response has no mapFeatures array"
+        )
+
     return features
+
+
+class TemporaryTIIError(Exception):
+    """Temporary TII server-side failure."""
+
+
+def fetch_catalog():
+    """Fetch TII catalog with bounded retries."""
+
+    log.info(
+        "Fetching TII camera catalog (maximum %d attempts)",
+        API_MAX_ATTEMPTS,
+    )
+
+    for attempt in range(1, API_MAX_ATTEMPTS + 1):
+
+        try:
+            features = fetch_catalog_once()
+
+            log.info(
+                "TII catalog received successfully: %d groups",
+                len(features),
+            )
+
+            return features
+
+        except HTTPError as exc:
+
+            if exc.code not in RETRYABLE_HTTP_CODES:
+                raise RuntimeError(
+                    "Non-retryable TII HTTP error: {} {}".format(
+                        exc.code,
+                        exc.reason,
+                    )
+                ) from exc
+
+            error_message = "HTTP {} {}".format(
+                exc.code,
+                exc.reason,
+            )
+
+        except (
+            URLError,
+            TimeoutError,
+            ConnectionError,
+            ConnectionResetError,
+        ) as exc:
+
+            error_message = "Connection error: {}".format(exc)
+
+        except TemporaryTIIError as exc:
+
+            error_message = str(exc)
+
+        except OSError as exc:
+
+            error_message = "Network/OS error: {}".format(exc)
+
+        if attempt >= API_MAX_ATTEMPTS:
+            log.error(
+                "TII catalog failed after %d attempts: %s",
+                attempt,
+                error_message,
+            )
+
+            raise RuntimeError(
+                "TII catalog unavailable after {} attempts: {}".format(
+                    attempt,
+                    error_message,
+                )
+            )
+
+        delay = retry_delay(attempt)
+
+        log.warning(
+            "TII request attempt %d/%d failed: %s. "
+            "Retrying in %.1f seconds.",
+            attempt,
+            API_MAX_ATTEMPTS,
+            error_message,
+            delay,
+        )
+
+        time.sleep(delay)
+
+    raise RuntimeError("Unexpected TII retry termination")
 
 
 def parse_candidates(groups):
@@ -156,49 +349,75 @@ def parse_candidates(groups):
     seen = set()
 
     for group in groups:
+
         if not isinstance(group, dict):
             continue
+
         if group.get("__typename") != "Camera":
             continue
 
         geometry_features = group.get("features") or []
+
         if not geometry_features:
             continue
 
-        geometry = (geometry_features[0] or {}).get("geometry") or {}
+        geometry = (
+            geometry_features[0] or {}
+        ).get("geometry") or {}
+
         coordinates = geometry.get("coordinates") or []
+
         if len(coordinates) < 2:
             continue
+
         try:
             longitude = float(coordinates[0])
             latitude = float(coordinates[1])
+
         except (TypeError, ValueError):
             continue
 
         # Keep only coordinates inside Ireland's geographic bounding box.
-        if not (-11.2 <= longitude <= -5.2 and 51.2 <= latitude <= 55.6):
+        if not (
+            -11.2 <= longitude <= -5.2
+            and 51.2 <= latitude <= 55.6
+        ):
             continue
 
         group_uri = clean(group.get("uri"))
         views = group.get("views") or []
+
         for view in views:
+
             if not isinstance(view, dict):
                 continue
+
             if clean(view.get("category")).upper() != "IMAGE":
                 continue
 
             image_url = clean(view.get("url"))
+
             if not valid_image_url(image_url):
                 continue
 
             view_uri = clean(view.get("uri"))
-            native_id = safe_id(view_uri or group_uri or image_url.rsplit("/", 1)[-1])
+
+            native_id = safe_id(
+                view_uri
+                or group_uri
+                or image_url.rsplit("/", 1)[-1]
+            )
+
             if not native_id or native_id in seen:
                 continue
+
             seen.add(native_id)
 
-            name = clean(view.get("title"), "TII Traffic Camera")
-            # Prefer a real location from the camera title; do not invent a town.
+            name = clean(
+                view.get("title"),
+                "TII Traffic Camera",
+            )
+
             candidates.append({
                 "id": PREFIX + native_id,
                 "name": name[:180],
@@ -220,132 +439,256 @@ def parse_candidates(groups):
 def image_is_live(url):
     if not valid_image_url(url):
         return False
+
     try:
-        request = Request(url, headers={
-            "User-Agent": HEADERS["User-Agent"],
-            "Accept": "image/jpeg,image/*;q=0.8,*/*;q=0.5",
-            "Range": "bytes=0-65535",
-            "Cache-Control": "no-cache",
-        })
+        request = Request(
+            url,
+            headers={
+                "User-Agent": HEADERS["User-Agent"],
+                "Accept": "image/jpeg,image/*;q=0.8,*/*;q=0.5",
+                "Range": "bytes=0-65535",
+                "Cache-Control": "no-cache",
+            },
+        )
+
         with urlopen(request, timeout=TIMEOUT) as response:
+
             final = urlparse(response.geturl())
-            if final.scheme != "https" or final.hostname != IMAGE_HOST:
+
+            if (
+                final.scheme != "https"
+                or final.hostname != IMAGE_HOST
+            ):
                 return False
-            content_type = (response.headers.get("Content-Type") or "").lower()
+
+            content_type = (
+                response.headers.get("Content-Type") or ""
+            ).lower()
+
             body = response.read(IMAGE_READ_SIZE)
             status = response.status
 
         return (
             status in (200, 206)
             and body.startswith(b"\xff\xd8\xff")
-            and (not content_type or "image/" in content_type)
+            and (
+                not content_type
+                or "image/" in content_type
+            )
         )
-    except (HTTPError, URLError, TimeoutError, OSError, ValueError):
+
+    except (
+        HTTPError,
+        URLError,
+        TimeoutError,
+        OSError,
+        ValueError,
+    ):
         return False
+
     except Exception as exc:
-        log.debug("Image validation failed for %s: %s", url, exc)
+        log.debug(
+            "Image validation failed for %s: %s",
+            url,
+            exc,
+        )
+
         return False
 
 
 def validate_candidates(candidates):
-    log.info("TII camera candidates: %d", len(candidates))
+    log.info(
+        "TII camera candidates: %d",
+        len(candidates),
+    )
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=IMAGE_WORKERS) as pool:
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=IMAGE_WORKERS
+    ) as pool:
+
         checked = list(pool.map(
-            lambda item: item if image_is_live(item["streamUrl"]) else None,
+            lambda item: (
+                item
+                if image_is_live(item["streamUrl"])
+                else None
+            ),
             candidates,
         ))
-    verified = [item for item in checked if item]
-    log.info("Verified TII JPEG images: %d / %d", len(verified), len(candidates))
+
+    verified = [
+        item for item in checked if item
+    ]
+
+    log.info(
+        "Verified TII JPEG images: %d / %d",
+        len(verified),
+        len(candidates),
+    )
+
     return verified
 
 
 def load_database():
     if not DB_PATH.exists():
-        raise FileNotFoundError("Camera database not found: {}".format(DB_PATH))
+        raise FileNotFoundError(
+            "Camera database not found: {}".format(DB_PATH)
+        )
+
     with DB_PATH.open("r", encoding="utf-8") as handle:
         data = json.load(handle)
-    if not isinstance(data, dict) or not isinstance(data.get("cameras"), list):
-        raise ValueError("Invalid cameras.json; refusing to overwrite")
+
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("cameras"), list)
+    ):
+        raise ValueError(
+            "Invalid cameras.json; refusing to overwrite"
+        )
+
     return data
 
 
 def save_database(data):
     fd, temp_path = tempfile.mkstemp(
-        prefix="cameras_", suffix=".json", dir=str(DB_PATH.parent)
+        prefix="cameras_",
+        suffix=".json",
+        dir=str(DB_PATH.parent),
     )
+
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, ensure_ascii=False, indent=2)
+
+            json.dump(
+                data,
+                handle,
+                ensure_ascii=False,
+                indent=2,
+            )
+
             handle.write("\n")
+
         os.replace(temp_path, DB_PATH)
+
     except Exception:
+
         try:
             os.unlink(temp_path)
+
         except OSError:
             pass
+
         raise
 
 
 def main():
-    log.info("Starting Ireland / TII camera collection")
+    log.info(
+        "Starting Ireland / TII camera collection"
+    )
+
     database = load_database()
+
     groups = fetch_catalog()
+
     candidates = parse_candidates(groups)
+
     if not candidates:
-        raise RuntimeError("TII returned no valid Irish camera candidates")
+        raise RuntimeError(
+            "TII returned no valid Irish camera candidates"
+        )
 
     verified = validate_candidates(candidates)
+
     if not verified:
-        raise RuntimeError("No TII image passed validation; database unchanged")
+        raise RuntimeError(
+            "No TII image passed validation; database unchanged"
+        )
 
     old_cameras = database["cameras"]
+
     old_count = sum(
-        1 for camera in old_cameras
-        if isinstance(camera, dict)
-        and str(camera.get("id", "")).startswith(PREFIX)
+        1
+        for camera in old_cameras
+        if (
+            isinstance(camera, dict)
+            and str(camera.get("id", "")).startswith(PREFIX)
+        )
     )
-    if old_count and len(verified) < old_count * MIN_REPLACEMENT_RATIO:
+
+    if (
+        old_count
+        and len(verified) < old_count * MIN_REPLACEMENT_RATIO
+    ):
         raise RuntimeError(
             "Safety threshold failed: {} verified vs {} existing; "
-            "old Ireland records retained".format(len(verified), old_count)
+            "old Ireland records retained".format(
+                len(verified),
+                old_count,
+            )
         )
 
     retained = [
-        camera for camera in old_cameras
+        camera
+        for camera in old_cameras
         if not (
             isinstance(camera, dict)
             and str(camera.get("id", "")).startswith(PREFIX)
         )
     ]
+
     used_urls = {
         str(camera.get("streamUrl", "")).strip().lower()
-        for camera in retained if isinstance(camera, dict)
+        for camera in retained
+        if isinstance(camera, dict)
     }
+
     additions = []
+
     for camera in verified:
+
         url = camera["streamUrl"].strip().lower()
+
         if url in used_urls:
             continue
+
         additions.append(camera)
         used_urls.add(url)
 
     if not additions:
-        raise RuntimeError("All verified Irish image URLs already exist")
+        raise RuntimeError(
+            "All verified Irish image URLs already exist"
+        )
 
     merged = retained + additions
+
     database["cameras"] = merged
     database["cameraCount"] = len(merged)
-    database["generatedAt"] = datetime.now(timezone.utc).isoformat()
+
+    database["generatedAt"] = (
+        datetime.now(timezone.utc).isoformat()
+    )
+
     save_database(database)
 
-    log.info("Ireland update complete: %d verified cameras added", len(additions))
-    log.info("Total database cameras: %d", len(merged))
+    log.info(
+        "Ireland update complete: %d verified cameras added",
+        len(additions),
+    )
+
+    log.info(
+        "Total database cameras: %d",
+        len(merged),
+    )
 
 
 if __name__ == "__main__":
+
     try:
         main()
+
     except Exception:
-        log.exception("Ireland collection failed; existing records were preserved")
+
+        log.exception(
+            "Ireland collection failed; existing records were preserved"
+        )
+
         raise
