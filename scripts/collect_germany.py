@@ -3,15 +3,17 @@
 """
 Collect German webcams from the public Webcams_DACH ArcGIS service.
 
-- Germany only (geographical filtering).
-- Downloads records using ArcGIS pagination.
+- Germany only, using geographical filtering.
+- Downloads records through ArcGIS pagination.
 - Verifies that camera URLs return actual image data.
-- Preserves all records from other countries and sources.
+- Preserves records from other countries and sources.
 - Keeps previous German records if collection fails or is unsafe.
 """
 
+import concurrent.futures
 import json
 import logging
+import math
 import os
 import re
 import tempfile
@@ -20,7 +22,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 
 
@@ -35,7 +37,6 @@ LAYER_URL = (
     "https://services.arcgis.com/OLiydejKCZTGhvWg/"
     "ArcGIS/rest/services/Webcams_DACH/FeatureServer/0"
 )
-
 QUERY_URL = LAYER_URL + "/query"
 
 SOURCE_PREFIX = "de_dach_"
@@ -43,23 +44,24 @@ COUNTRY_NAME = "Germany"
 
 PAGE_SIZE = 1000
 MAX_FEATURES = 20000
+MAX_RESPONSE_SIZE = 20 * 1024 * 1024
 
 REQUEST_TIMEOUT = 25
 IMAGE_TIMEOUT = 15
-IMAGE_READ_LIMIT = 64
+IMAGE_READ_LIMIT = 65536
+IMAGE_WORKERS = 12
 
 MINIMUM_REPLACEMENT_RATIO = 0.50
 
 USER_AGENT = (
-    "WorldLiveCamerasDatabase/1.0 "
-    "(public webcam catalog collector)"
+    "Mozilla/5.0 (compatible; "
+    "WorldLiveCamerasDatabase/1.0)"
 )
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [GERMANY] %(levelname)s: %(message)s",
 )
-
 log = logging.getLogger("germany")
 
 
@@ -147,32 +149,25 @@ def clean_text(value, max_length=250):
         return ""
 
     value = str(value).strip()
-    value = re.sub(r"\s+", " ", value)
-
-    return value[:max_length]
+    return re.sub(r"\s+", " ", value)[:max_length]
 
 
 def safe_id(value):
     value = clean_text(value, 80)
     value = re.sub(r"[^a-zA-Z0-9_-]+", "_", value)
-
     return value.strip("_")
 
 
 def point_in_polygon(longitude, latitude, polygon):
-    """
-    Ray-casting point-in-polygon test.
-    """
+    """Ray-casting point-in-polygon test."""
 
-    inside = False
-    count = len(polygon)
-
-    if count < 3:
+    if len(polygon) < 3:
         return False
 
-    j = count - 1
+    inside = False
+    j = len(polygon) - 1
 
-    for i in range(count):
+    for i in range(len(polygon)):
         xi, yi = polygon[i]
         xj, yj = polygon[j]
 
@@ -204,9 +199,23 @@ def is_public_http_url(value):
             and not parsed.username
             and not parsed.password
         )
-
     except Exception:
         return False
+
+
+def classify_camera(name, hint):
+    text_value = (name + " " + hint).lower()
+
+    traffic_words = (
+        "autobahn", "straße", "strasse", "road",
+        "verkehr", "highway", "traffic", "brücke",
+        "brucke", "bridge", "kreuz", "junction"
+    )
+
+    if any(word in text_value for word in traffic_words):
+        return "Traffic"
+
+    return "Scenic"
 
 
 # --------------------------------------------------
@@ -214,8 +223,6 @@ def is_public_http_url(value):
 # --------------------------------------------------
 
 def fetch_json(url, params=None):
-    from urllib.parse import urlencode
-
     if params:
         url += "?" + urlencode(params)
 
@@ -227,19 +234,23 @@ def fetch_json(url, params=None):
         },
     )
 
-    with urlopen(
-        request,
-        timeout=REQUEST_TIMEOUT,
-    ) as response:
-
+    with urlopen(request, timeout=REQUEST_TIMEOUT) as response:
         if response.status != 200:
             raise RuntimeError(
-                "HTTP status {}".format(response.status)
+                "ArcGIS HTTP status {}".format(response.status)
             )
 
-        content = response.read(20 * 1024 * 1024)
+        content = response.read(MAX_RESPONSE_SIZE + 1)
 
-    return json.loads(content.decode("utf-8"))
+    if len(content) > MAX_RESPONSE_SIZE:
+        raise RuntimeError("ArcGIS response exceeded size limit")
+
+    try:
+        return json.loads(content.decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(
+            "Invalid ArcGIS JSON response: {}".format(exc)
+        ) from exc
 
 
 # --------------------------------------------------
@@ -251,29 +262,27 @@ def valid_image_magic(data):
         return False
 
     signatures = (
-        b"\xff\xd8\xff",                 # JPEG
-        b"\x89PNG\r\n\x1a\n",            # PNG
-        b"GIF87a",                       # GIF
-        b"GIF89a",                       # GIF
-        b"BM",                            # BMP
-        b"II*\x00",                       # TIFF little endian
-        b"MM\x00*",                       # TIFF big endian
+        b"\xff\xd8\xff",              # JPEG
+        b"\x89PNG\r\n\x1a\n",         # PNG
+        b"GIF87a",                    # GIF
+        b"GIF89a",                    # GIF
+        b"BM",                        # BMP
+        b"II*\x00",                   # TIFF
+        b"MM\x00*",                   # TIFF
     )
 
     if any(data.startswith(sig) for sig in signatures):
         return True
 
-    if len(data) >= 12:
-        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-            return True
-
-    return False
+    return (
+        len(data) >= 12
+        and data[:4] == b"RIFF"
+        and data[8:12] == b"WEBP"
+    )
 
 
 def image_is_live(url):
-    """
-    Verify that the URL returns recognizable image bytes.
-    """
+    """Return True only when the URL returns recognizable image bytes."""
 
     if not is_public_http_url(url):
         return False
@@ -283,17 +292,13 @@ def image_is_live(url):
         headers={
             "User-Agent": USER_AGENT,
             "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
-            "Range": "bytes=0-1023",
+            "Range": "bytes=0-65535",
             "Cache-Control": "no-cache",
         },
     )
 
     try:
-        with urlopen(
-            request,
-            timeout=IMAGE_TIMEOUT,
-        ) as response:
-
+        with urlopen(request, timeout=IMAGE_TIMEOUT) as response:
             if response.status not in (200, 206):
                 return False
 
@@ -308,10 +313,15 @@ def image_is_live(url):
                 return False
 
             data = response.read(IMAGE_READ_LIMIT)
-
             return valid_image_magic(data)
 
-    except (HTTPError, URLError, TimeoutError, OSError, ValueError):
+    except (
+        HTTPError,
+        URLError,
+        TimeoutError,
+        OSError,
+        ValueError,
+    ):
         return False
 
     except Exception as exc:
@@ -326,9 +336,9 @@ def image_is_live(url):
 def collect_arcgis_features():
     all_features = []
     offset = 0
+    page_number = 0
 
     while offset < MAX_FEATURES:
-
         params = {
             "where": "1=1",
             "outFields": "OBJECTID,Lage,Hinweis,URL",
@@ -340,72 +350,83 @@ def collect_arcgis_features():
             "f": "json",
         }
 
-        log.info(
-            "Downloading ArcGIS records: offset=%s",
-            offset,
-        )
+        log.info("Downloading ArcGIS page at offset=%s", offset)
 
         data = fetch_json(QUERY_URL, params)
 
-        if "error" in data:
+        if not isinstance(data, dict):
+            raise RuntimeError("Invalid ArcGIS response")
+
+        if data.get("error"):
             raise RuntimeError(
                 "ArcGIS error: {}".format(data["error"])
             )
 
-        features = data.get("features", [])
+        features = data.get("features")
 
         if not isinstance(features, list):
-            raise RuntimeError("Invalid ArcGIS features response")
+            raise RuntimeError("Missing ArcGIS features array")
 
         if not features:
+            if page_number == 0:
+                raise RuntimeError("ArcGIS returned no records")
             break
 
         all_features.extend(features)
+        page_number += 1
 
         log.info(
-            "Downloaded %s records (total=%s)",
+            "Downloaded %s records; total=%s",
             len(features),
             len(all_features),
         )
 
-        offset += len(features)
+        if len(all_features) >= MAX_FEATURES:
+            raise RuntimeError(
+                "Maximum feature limit reached. "
+                "Refusing to use a potentially incomplete result."
+            )
+
+        if data.get("exceededTransferLimit"):
+            offset += len(features)
+            time.sleep(0.2)
+            continue
 
         if len(features) < PAGE_SIZE:
             break
 
+        offset += len(features)
         time.sleep(0.2)
 
     if not all_features:
         raise RuntimeError("ArcGIS returned no records")
 
-    if len(all_features) >= MAX_FEATURES:
-        log.warning(
-            "Maximum record limit reached; results may be incomplete"
-        )
-
     return all_features
 
 
 # --------------------------------------------------
-# Convert ArcGIS feature to application camera
+# Convert ArcGIS feature to camera
 # --------------------------------------------------
 
 def make_camera(feature):
     attributes = feature.get("attributes") or {}
     geometry = feature.get("geometry") or {}
 
+    if not isinstance(attributes, dict):
+        return None
+
+    if not isinstance(geometry, dict):
+        return None
+
     object_id = attributes.get("OBJECTID")
-    name = clean_text(attributes.get("Lage"), 100)
+    name = clean_text(attributes.get("Lage"), 120)
     hint = clean_text(attributes.get("Hinweis"), 250)
-    image_url = clean_text(attributes.get("URL"), 1000)
+    image_url = clean_text(attributes.get("URL"), 1500)
 
     longitude = geometry.get("x")
     latitude = geometry.get("y")
 
-    if object_id is None:
-        return None
-
-    if not name or not image_url:
+    if object_id is None or not name or not image_url:
         return None
 
     try:
@@ -420,7 +441,6 @@ def make_camera(feature):
     if not (-90 <= latitude <= 90):
         return None
 
-    # Restrict records to Germany.
     if not point_in_polygon(
         longitude,
         latitude,
@@ -428,9 +448,7 @@ def make_camera(feature):
     ):
         return None
 
-    # Only direct image URLs are accepted.
-    if not image_is_live(image_url):
-        log.info("Rejected unavailable/non-image URL: %s", name)
+    if not is_public_http_url(image_url):
         return None
 
     camera_id = SOURCE_PREFIX + safe_id(object_id)
@@ -439,13 +457,13 @@ def make_camera(feature):
         "id": camera_id,
         "name": name,
         "country": COUNTRY_NAME,
-        "city": name,
-        "category": "webcam",
+        "city": hint or "Germany",
+        "category": classify_camera(name, hint),
         "streamUrl": image_url,
         "latitude": latitude,
         "longitude": longitude,
-        "streamType": "image",
-        "attribution": hint or "Webcams_DACH",
+        "streamType": "IMAGE",
+        "attribution": "Webcams_DACH",
         "sourceUrl": LAYER_URL,
         "imageUpdateIntervalMinutes": 5,
     }
@@ -467,9 +485,7 @@ def load_database():
     if not isinstance(database, dict):
         raise RuntimeError("Invalid camera database structure")
 
-    cameras = database.get("cameras")
-
-    if not isinstance(cameras, list):
+    if not isinstance(database.get("cameras"), list):
         raise RuntimeError("Database cameras field is not a list")
 
     return database
@@ -481,7 +497,8 @@ def merge_cameras(database, new_cameras):
     old_germany = [
         camera
         for camera in old_cameras
-        if str(camera.get("id", "")).startswith(SOURCE_PREFIX)
+        if isinstance(camera, dict)
+        and str(camera.get("id", "")).startswith(SOURCE_PREFIX)
     ]
 
     log.info("Previous Germany records: %s", len(old_germany))
@@ -495,23 +512,25 @@ def merge_cameras(database, new_cameras):
     if old_germany:
         minimum_allowed = max(
             1,
-            int(len(old_germany) * MINIMUM_REPLACEMENT_RATIO),
+            math.ceil(
+                len(old_germany) * MINIMUM_REPLACEMENT_RATIO
+            ),
         )
 
         if len(new_cameras) < minimum_allowed:
             raise RuntimeError(
-                "Unsafe update: received {} cameras, minimum required {}. "
-                "Existing German records preserved.".format(
-                    len(new_cameras),
-                    minimum_allowed,
-                )
+                "Unsafe update: received {} cameras; "
+                "minimum required {}. Previous German records preserved."
+                .format(len(new_cameras), minimum_allowed)
             )
 
-    # Remove only records belonging to this collector.
     preserved = [
         camera
         for camera in old_cameras
-        if not str(camera.get("id", "")).startswith(SOURCE_PREFIX)
+        if not (
+            isinstance(camera, dict)
+            and str(camera.get("id", "")).startswith(SOURCE_PREFIX)
+        )
     ]
 
     merged = preserved + new_cameras
@@ -538,32 +557,22 @@ def save_database(database):
     )
 
     try:
-        with os.fdopen(
-            fd,
-            "w",
-            encoding="utf-8",
-        ) as file:
-
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
             json.dump(
                 database,
                 file,
                 ensure_ascii=False,
                 indent=2,
             )
-
             file.write("\n")
 
-        os.replace(
-            temporary_path,
-            DATABASE_FILE,
-        )
+        os.replace(temporary_path, DATABASE_FILE)
 
     except Exception:
         try:
             os.unlink(temporary_path)
         except OSError:
             pass
-
         raise
 
 
@@ -575,12 +584,11 @@ def main():
     log.info("Starting Germany webcam collection")
 
     database = load_database()
-
     features = collect_arcgis_features()
 
-    log.info("Total ArcGIS records: %s", len(features))
+    log.info("Total ArcGIS records downloaded: %s", len(features))
 
-    new_cameras = []
+    candidates = []
     seen_ids = set()
     seen_urls = set()
 
@@ -591,18 +599,46 @@ def main():
             continue
 
         camera_id = camera["id"]
-        image_url = camera["streamUrl"]
+        image_url = camera["streamUrl"].strip().lower()
 
-        if camera_id in seen_ids:
-            continue
-
-        if image_url in seen_urls:
+        if camera_id in seen_ids or image_url in seen_urls:
             continue
 
         seen_ids.add(camera_id)
         seen_urls.add(image_url)
+        candidates.append(camera)
 
-        new_cameras.append(camera)
+    log.info("German image candidates: %s", len(candidates))
+
+    if not candidates:
+        raise RuntimeError(
+            "No German camera candidates found. "
+            "Database was not modified."
+        )
+
+    log.info(
+        "Checking image URLs using %s workers",
+        IMAGE_WORKERS,
+    )
+
+    def validate(camera):
+        if image_is_live(camera["streamUrl"]):
+            return camera
+
+        log.warning(
+            "Rejected unavailable/non-image URL: %s",
+            camera["name"],
+        )
+        return None
+
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=IMAGE_WORKERS
+    ) as executor:
+        checked = list(executor.map(validate, candidates))
+
+    new_cameras = [
+        camera for camera in checked if camera is not None
+    ]
 
     if not new_cameras:
         raise RuntimeError(
@@ -620,7 +656,10 @@ def main():
     log.info("-----------------------------------")
     log.info("Germany update complete")
     log.info("Verified German cameras: %s", len(new_cameras))
-    log.info("Total database cameras: %s", len(updated_database["cameras"]))
+    log.info(
+        "Total database cameras: %s",
+        len(updated_database["cameras"]),
+    )
     log.info("-----------------------------------")
 
 
@@ -629,6 +668,7 @@ if __name__ == "__main__":
         main()
     except Exception:
         log.exception(
-            "Germany collection failed. Existing database was not replaced."
+            "Germany collection failed. "
+            "Existing database was not replaced."
         )
         raise
