@@ -72,6 +72,12 @@ jobs:
         run: |
           python scripts/collect_spain.py
 
+      - name: Collect Irish cameras
+        id: collect-ireland
+        continue-on-error: true
+        run: |
+          python scripts/collect_ireland.py
+
       - name: Validate camera database
         run: |
           python -m json.tool data/cameras.json > /dev/null
@@ -92,7 +98,7 @@ jobs:
           fi
 
       - name: Report collection failures
-        if: steps.collect-australia.outcome == 'failure' || steps.collect-germany.outcome == 'failure' || steps.collect-china.outcome == 'failure' || steps.collect-finland.outcome == 'failure' || steps.collect-spain.outcome == 'failure'
+        if: steps.collect-australia.outcome == 'failure' || steps.collect-germany.outcome == 'failure' || steps.collect-china.outcome == 'failure' || steps.collect-finland.outcome == 'failure' || steps.collect-spain.outcome == 'failure' || steps.collect-ireland.outcome == 'failure'
         run: |
           echo "WARNING: One or more country collectors failed."
 
@@ -114,6 +120,10 @@ jobs:
 
           if [ "${{ steps.collect-spain.outcome }}" = "failure" ]; then
             echo "Spanish camera collection failed."
+          fi
+
+          if [ "${{ steps.collect-ireland.outcome }}" = "failure" ]; then
+            echo "Irish camera collection failed."
           fi
 
           echo "The database was validated and committed if changes were available."
