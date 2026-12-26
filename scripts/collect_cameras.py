@@ -15,6 +15,13 @@ Japan CCD Camera ViewMap:
 - Preserves old Japan records if collection is empty or drops below
   the configured replacement ratio.
 
+Caltrans:
+- Collects camera metadata district by district.
+- Validates image URLs concurrently to reduce workflow runtime.
+- Uses a shorter timeout for image probes.
+- Preserves the previous Caltrans catalog if any district metadata request
+  fails, or if the validated replacement catalog is too small.
+
 Database safety:
 - Previous records are preserved when a provider fails.
 - Previous records are also preserved when a provider returns zero cameras.
@@ -39,8 +46,12 @@ DB_PATH = ROOT / "data" / "cameras.json"
 
 UA = "WorldLiveCamerasDatabase/1.2"
 TIMEOUT = 20
+PROBE_TIMEOUT = 8
 MAX_API = 32 * 1024 * 1024
 MAX_PROBE = 256 * 1024
+
+CALTRANS_IMAGE_WORKERS = 24
+CALTRANS_MIN_REPLACEMENT_RATIO = 0.50
 
 PREFIX = {
     "caltrans": "caltrans_",
@@ -150,7 +161,7 @@ def is_public_http_or_https(url):
         return False
 
 
-def fetch(url, headers=None, limit=MAX_API):
+def fetch(url, headers=None, limit=MAX_API, timeout=TIMEOUT):
     if not is_public_https(url):
         raise ValueError(
             "Rejected non-public or non-HTTPS URL"
@@ -166,7 +177,7 @@ def fetch(url, headers=None, limit=MAX_API):
 
     req = Request(url, headers=request_headers)
 
-    with urlopen(req, timeout=TIMEOUT) as response:
+    with urlopen(req, timeout=timeout) as response:
         final_url = response.geturl()
 
         if not is_public_https(final_url):
@@ -348,7 +359,8 @@ def validate_stream(url, declared="", allow_403=False):
         body, response_headers, final_url = fetch(
             url,
             headers,
-            MAX_PROBE
+            MAX_PROBE,
+            timeout=PROBE_TIMEOUT
         )
 
         if not body:
@@ -724,12 +736,17 @@ def collect_japan():
 
 
 def collect_caltrans():
-    result = []
-
+    """Collect Caltrans metadata first, then validate images concurrently."""
     source_page = (
         "https://cwwp2.dot.ca.gov/documentation/cctv/cctv.htm"
     )
 
+    candidates = []
+    failed_districts = []
+
+    # Metadata requests remain sequential and use the normal API timeout.
+    # If any district metadata request fails, fail the provider as a whole
+    # so main() preserves the complete previous Caltrans catalog.
     for district in range(1, 13):
         url = (
             "https://cwwp2.dot.ca.gov/data/"
@@ -737,7 +754,15 @@ def collect_caltrans():
             f"cctvStatusD{district:02d}.json"
         )
 
-        payload = fetch_json(url)
+        try:
+            payload = fetch_json(url)
+        except Exception as exc:
+            failed_districts.append(district)
+            log(
+                f"Caltrans district {district}: metadata request failed: "
+                f"{str(exc)[:160]}"
+            )
+            continue
 
         rows = (
             payload.get("data", [])
@@ -745,7 +770,7 @@ def collect_caltrans():
             else []
         )
 
-        before = len(result)
+        district_candidates = 0
 
         for row in rows:
             c = row.get("cctv", {}) if isinstance(row, dict) else {}
@@ -772,7 +797,13 @@ def collect_caltrans():
                 or c.get("id")
             )
 
-            if not camera_id:
+            if not camera_id or not text(url_value):
+                continue
+
+            lat = as_float(loc.get("latitude"))
+            lon = as_float(loc.get("longitude"))
+
+            if not valid_point(lat, lon):
                 continue
 
             name = text(
@@ -788,28 +819,83 @@ def collect_caltrans():
                 f"California District {district}"
             )
 
-            item = make_camera(
-                "caltrans",
-                f"d{district}_{camera_id}",
-                name,
-                "United States",
-                city,
-                "Traffic",
-                url_value,
-                loc.get("latitude"),
-                loc.get("longitude"),
-                source_page,
-                "IMAGE",
-                5
-            )
-
-            if item:
-                result.append(item)
+            candidates.append({
+                "source": "caltrans",
+                "camera_id": f"d{district}_{camera_id}",
+                "name": name,
+                "country": "United States",
+                "city": city,
+                "category": "Traffic",
+                "url": text(url_value),
+                "lat": lat,
+                "lon": lon,
+                "source_url": source_page,
+                "declared": "IMAGE",
+                "interval": 5,
+                "district": district
+            })
+            district_candidates += 1
 
         log(
             f"Caltrans district {district}: "
-            f"{len(result) - before} validated"
+            f"{district_candidates} candidates queued"
         )
+
+    if failed_districts:
+        failed_text = ", ".join(str(value) for value in failed_districts)
+        raise RuntimeError(
+            "Caltrans metadata failed for district(s) "
+            + failed_text
+            + "; preserving the previous complete Caltrans catalog"
+        )
+
+    if not candidates:
+        log("Caltrans: no valid camera candidates received")
+        return []
+
+    def validate_candidate(candidate):
+        item = make_camera(
+            candidate["source"],
+            candidate["camera_id"],
+            candidate["name"],
+            candidate["country"],
+            candidate["city"],
+            candidate["category"],
+            candidate["url"],
+            candidate["lat"],
+            candidate["lon"],
+            candidate["source_url"],
+            candidate["declared"],
+            candidate["interval"]
+        )
+        return candidate["district"], item
+
+    result = []
+    validated_by_district = {}
+
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=CALTRANS_IMAGE_WORKERS
+    ) as executor:
+        for district, item in executor.map(
+            validate_candidate, candidates
+        ):
+            if item:
+                result.append(item)
+                validated_by_district[district] = (
+                    validated_by_district.get(district, 0) + 1
+                )
+
+    for district in range(1, 13):
+        log(
+            f"Caltrans district {district}: "
+            f"{validated_by_district.get(district, 0)} validated"
+        )
+
+    log(
+        f"Caltrans: {len(result)} images validated from "
+        f"{len(candidates)} candidates using "
+        f"{CALTRANS_IMAGE_WORKERS} workers"
+    )
 
     return result
 
@@ -1140,6 +1226,18 @@ def main():
         old_count = sum(
             1 for key in merged if key.startswith(prefix)
         )
+
+        if source == "caltrans" and old_count and (
+            len(new_cameras)
+            < old_count * CALTRANS_MIN_REPLACEMENT_RATIO
+        ):
+            log(
+                f"caltrans: received {len(new_cameras)} cameras "
+                f"but {old_count} existed; below "
+                f"{CALTRANS_MIN_REPLACEMENT_RATIO:.0%} safety threshold; "
+                "preserving previous records"
+            )
+            continue
 
         if source in ("japan_roads", "japan_rivers"):
             if old_count and (
