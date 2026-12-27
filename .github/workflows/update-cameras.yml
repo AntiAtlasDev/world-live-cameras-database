@@ -190,6 +190,12 @@ jobs:
         run: |
           python scripts/collect_morocco.py
 
+      - name: Collect Portugal cameras
+        id: collect-portugal
+        continue-on-error: true
+        run: |
+          python scripts/collect_portugal.py
+
       - name: Validate camera database
         id: validate-database
         run: |
@@ -303,7 +309,8 @@ jobs:
             steps.collect-madrid.outcome == 'failure' ||
             steps.collect-vitoria.outcome == 'failure' ||
             steps.collect-czech.outcome == 'failure' ||
-            steps.collect-morocco.outcome == 'failure'
+            steps.collect-morocco.outcome == 'failure' ||
+            steps.collect-portugal.outcome == 'failure'
           )
         run: |
           echo "WARNING: One or more workflow steps failed."
@@ -414,6 +421,10 @@ jobs:
 
           if [ "${{ steps.collect-morocco.outcome }}" = "failure" ]; then
             echo "Morocco camera collection failed."
+          fi
+
+          if [ "${{ steps.collect-portugal.outcome }}" = "failure" ]; then
+            echo "Portugal camera collection failed."
           fi
 
           exit 1
