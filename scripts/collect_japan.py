@@ -285,7 +285,16 @@ def collect_japan_layer(source, layer_id):
                 f"Japan layer {layer_id}: missing features array"
             )
 
+        exceeded_limit = (
+            payload.get("exceededTransferLimit") is True
+        )
+
         if not features:
+            if exceeded_limit:
+                raise RuntimeError(
+                    f"Japan {source}: ArcGIS reported more records "
+                    "but returned an empty page"
+                )
             break
 
         page_ids = []
@@ -343,10 +352,14 @@ def collect_japan_layer(source, layer_id):
         log(
             f"Japan {source}: page {page_number + 1}, "
             f"{len(features)} features, "
-            f"{len(result)} unique candidates"
+            f"{len(result)} unique candidates, "
+            f"more_records={exceeded_limit}"
         )
 
-        if len(features) < JAPAN_BATCH_SIZE:
+        # Continue whenever ArcGIS explicitly reports that
+        # additional records remain, even if this page contains
+        # fewer than JAPAN_BATCH_SIZE features.
+        if not exceeded_limit and len(features) < JAPAN_BATCH_SIZE:
             break
 
         offset += len(features)
