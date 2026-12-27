@@ -710,19 +710,14 @@ def main():
 
     except TIIUnavailableError as exc:
 
-        if old_count:
-            log.warning(
-                "%s. Keeping all %d existing Irish cameras. "
-                "No database changes will be made.",
-                exc,
-                old_count,
-            )
-            return
+        log.warning(
+            "%s. Keeping all %d existing Irish cameras. "
+            "No database changes will be made.",
+            exc,
+            old_count,
+        )
 
-        raise RuntimeError(
-            "TII is unavailable and no existing Irish cameras "
-            "are available to preserve."
-        ) from exc
+        return
 
     candidates = parse_candidates(groups)
 
