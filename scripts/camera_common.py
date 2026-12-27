@@ -58,6 +58,7 @@ PREFIX = {
     "vitoria_gasteiz": "es_vitoria_",
     "morocco_vision": "ma_vision_",
     "czech_medipo": "cz_medipo_",
+    "portugal_viaverde": "pt_viaverde_",
 }
 
 ATTRIBUTION = {
@@ -79,6 +80,7 @@ ATTRIBUTION = {
     "vitoria_gasteiz": "Ayuntamiento de Vitoria-Gasteiz",
     "morocco_vision": "Essaouira Maroc Webcam / Vision-Environnement",
     "czech_medipo": "MEDIPO-SI, s.r.o. / SÚS Jihomoravského kraje",
+    "portugal_viaverde": "Via Verde Portugal",
 }
 
 _dns_cache = {}
