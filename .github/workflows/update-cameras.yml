@@ -165,6 +165,12 @@ jobs:
         run: |
           python scripts/collect_hongkong.py
 
+      - name: Collect Madrid Calle 30 cameras
+        id: collect-madrid
+        continue-on-error: true
+        run: |
+          python scripts/collect_madrid.py
+
       - name: Validate camera database
         run: |
           python -m json.tool data/cameras.json > /dev/null
@@ -214,7 +220,7 @@ jobs:
           exit 1
 
       - name: Report collection failures
-        if: always() && (steps.collect-ontario.outcome == 'failure' || steps.collect-tfl.outcome == 'failure' || steps.collect-nsw.outcome == 'failure' || steps.collect-caltrans.outcome == 'failure' || steps.collect-japan.outcome == 'failure' || steps.collect-australia.outcome == 'failure' || steps.collect-germany.outcome == 'failure' || steps.collect-finland.outcome == 'failure' || steps.collect-spain.outcome == 'failure' || steps.collect-france.outcome == 'failure' || steps.collect-ireland.outcome == 'failure' || steps.collect-norway.outcome == 'failure' || steps.collect-taiwan.outcome == 'failure' || steps.collect-croatia.outcome == 'failure' || steps.collect-poland.outcome == 'failure' || steps.collect-iceland.outcome == 'failure' || steps.collect-estonia.outcome == 'failure' || steps.collect-singapore.outcome == 'failure' || steps.collect-switzerland.outcome == 'failure' || steps.collect-quebec.outcome == 'failure' || steps.collect-hongkong.outcome == 'failure')
+        if: always() && (steps.collect-ontario.outcome == 'failure' || steps.collect-tfl.outcome == 'failure' || steps.collect-nsw.outcome == 'failure' || steps.collect-caltrans.outcome == 'failure' || steps.collect-japan.outcome == 'failure' || steps.collect-australia.outcome == 'failure' || steps.collect-germany.outcome == 'failure' || steps.collect-finland.outcome == 'failure' || steps.collect-spain.outcome == 'failure' || steps.collect-france.outcome == 'failure' || steps.collect-ireland.outcome == 'failure' || steps.collect-norway.outcome == 'failure' || steps.collect-taiwan.outcome == 'failure' || steps.collect-croatia.outcome == 'failure' || steps.collect-poland.outcome == 'failure' || steps.collect-iceland.outcome == 'failure' || steps.collect-estonia.outcome == 'failure' || steps.collect-singapore.outcome == 'failure' || steps.collect-switzerland.outcome == 'failure' || steps.collect-quebec.outcome == 'failure' || steps.collect-hongkong.outcome == 'failure' || steps.collect-madrid.outcome == 'failure')
         run: |
           echo "WARNING: One or more camera collectors failed."
 
@@ -300,6 +306,10 @@ jobs:
 
           if [ "${{ steps.collect-hongkong.outcome }}" = "failure" ]; then
             echo "Hong Kong camera collection failed."
+          fi
+
+          if [ "${{ steps.collect-madrid.outcome }}" = "failure" ]; then
+            echo "Madrid Calle 30 camera collection failed."
           fi
 
           echo "The database was validated and committed if changes were available."
