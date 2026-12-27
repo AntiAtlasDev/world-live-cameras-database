@@ -45,6 +45,7 @@ ATTRIBUTION = "HAK / Croatian National Access Point"
 
 REQUEST_TIMEOUT = 60
 MAX_RETRIES = 5
+IMAGE_MAX_RETRIES = 3
 MAX_WORKERS = 24
 
 MIN_VERIFIED_CAMERAS = 5
@@ -70,8 +71,10 @@ def local_name(tag):
 
 def child_text(element, wanted_name):
     """Find a child element by its local XML name."""
+    wanted_name = wanted_name.lower()
+
     for child in element.iter():
-        if local_name(child.tag) == wanted_name:
+        if local_name(child.tag).lower() == wanted_name:
             if child.text:
                 return child.text.strip()
 
@@ -141,10 +144,10 @@ def valid_image_url(url):
     try:
         parsed = urlparse(url)
 
-        if parsed.scheme != "https":
+        if parsed.scheme.lower() != "https":
             return False
 
-        if parsed.hostname != "api.hak.hr":
+        if (parsed.hostname or "").lower() != "api.hak.hr":
             return False
 
         if not parsed.path.startswith("/rest/2.8/webcams/"):
@@ -162,7 +165,7 @@ def parse_coordinates(item):
     latitude longitude
     """
     for element in item.iter():
-        if local_name(element.tag) != "point":
+        if local_name(element.tag).lower() != "point":
             continue
 
         if not element.text:
@@ -206,7 +209,7 @@ def parse_feed(xml_data):
     seen_urls = set()
 
     for item in root.iter():
-        if local_name(item.tag) != "item":
+        if local_name(item.tag).lower() != "item":
             continue
 
         camera_id = child_text(item, "ID")
@@ -247,15 +250,16 @@ def parse_feed(xml_data):
         title = title.strip()
 
         unique_id = f"hr_hak_{camera_id}"
+        normalized_url = image_url.rstrip("/").lower()
 
         if unique_id in seen_ids:
             continue
 
-        if image_url in seen_urls:
+        if normalized_url in seen_urls:
             continue
 
         seen_ids.add(unique_id)
-        seen_urls.add(image_url)
+        seen_urls.add(normalized_url)
 
         candidates.append({
             "id": unique_id,
@@ -281,60 +285,77 @@ def verify_camera(camera):
     JPEG magic bytes: FF D8 FF
     """
     url = camera["streamUrl"]
+    last_error = None
 
-    try:
-        request = Request(
-            url,
-            headers={
-                "User-Agent": USER_AGENT,
-                "Accept": "image/jpeg,image/*,*/*",
-                "Connection": "close",
-            },
-        )
-
-        with urlopen(
-            request,
-            timeout=REQUEST_TIMEOUT
-        ) as response:
-
-            if response.getcode() != 200:
-                return None
-
-            content_type = (
-                response.headers.get("Content-Type", "")
-                .lower()
+    for attempt in range(1, IMAGE_MAX_RETRIES + 1):
+        try:
+            request = Request(
+                url,
+                headers={
+                    "User-Agent": USER_AGENT,
+                    "Accept": "image/jpeg,image/*,*/*",
+                    "Connection": "close",
+                },
             )
 
-            image_data = response.read(16)
+            with urlopen(
+                request,
+                timeout=REQUEST_TIMEOUT
+            ) as response:
 
-            if len(image_data) < 3:
-                return None
+                if response.getcode() != 200:
+                    raise RuntimeError(
+                        f"Unexpected HTTP status: {response.getcode()}"
+                    )
 
-            if not image_data.startswith(b"\xff\xd8\xff"):
-                return None
+                content_type = (
+                    response.headers.get("Content-Type", "")
+                    .lower()
+                )
 
-            if (
-                content_type
-                and "image" not in content_type
-                and "octet-stream" not in content_type
-            ):
-                return None
+                image_data = response.read(16)
 
-            return camera
+                if len(image_data) < 3:
+                    raise ValueError("Image response is too short")
 
-    except (
-        HTTPError,
-        URLError,
-        TimeoutError,
-        OSError,
-        Exception,
-    ) as exc:
-        log.debug(
-            "Camera verification failed (%s): %s",
-            camera["id"],
-            exc,
-        )
-        return None
+                if not image_data.startswith(b"\xff\xd8\xff"):
+                    raise ValueError("Response is not a valid JPEG")
+
+                if (
+                    content_type
+                    and "image" not in content_type
+                    and "octet-stream" not in content_type
+                ):
+                    raise ValueError(
+                        f"Unexpected content type: {content_type}"
+                    )
+
+                return camera
+
+        except Exception as exc:
+            last_error = exc
+
+            if attempt < IMAGE_MAX_RETRIES:
+                delay = 2 ** attempt
+
+                log.debug(
+                    "Image verification retry %s/%s for %s: %s",
+                    attempt,
+                    IMAGE_MAX_RETRIES,
+                    camera["id"],
+                    exc,
+                )
+
+                time.sleep(delay)
+
+    log.debug(
+        "Camera verification failed after %s attempts (%s): %s",
+        IMAGE_MAX_RETRIES,
+        camera["id"],
+        last_error,
+    )
+
+    return None
 
 
 def verify_cameras(candidates):
@@ -459,13 +480,17 @@ def update_database(new_cameras):
     old_croatia = [
         camera
         for camera in old_cameras
-        if camera.get("country", "").lower() == "croatia"
+        if isinstance(camera, dict)
+        and str(camera.get("country", "")).lower() == "croatia"
     ]
 
     other_countries = [
         camera
         for camera in old_cameras
-        if camera.get("country", "").lower() != "croatia"
+        if not (
+            isinstance(camera, dict)
+            and str(camera.get("country", "")).lower() == "croatia"
+        )
     ]
 
     log.info(
@@ -513,14 +538,16 @@ def update_database(new_cameras):
         if not camera_id or not stream_url:
             continue
 
+        normalized_url = str(stream_url).rstrip("/").lower()
+
         if camera_id in seen_ids:
             continue
 
-        if stream_url in seen_urls:
+        if normalized_url in seen_urls:
             continue
 
         seen_ids.add(camera_id)
-        seen_urls.add(stream_url)
+        seen_urls.add(normalized_url)
 
         final_cameras.append(camera)
 
