@@ -51,6 +51,7 @@ PREFIX = {
     "madrid_m30": "es_madrid_m30_",
     "vitoria_gasteiz": "es_vitoria_",
     "morocco_vision": "ma_vision_",
+    "czech_medipo": "cz_medipo_",
 }
 
 ATTRIBUTION = {
@@ -71,6 +72,7 @@ ATTRIBUTION = {
     "madrid_m30": "Madrid Calle 30, S.A. / Ayuntamiento de Madrid",
     "vitoria_gasteiz": "Ayuntamiento de Vitoria-Gasteiz",
     "morocco_vision": "Essaouira Maroc Webcam / Vision-Environnement",
+    "czech_medipo": "MEDIPO-SI, s.r.o. / SÚS Jihomoravského kraje",
 }
 
 _dns_cache = {}
