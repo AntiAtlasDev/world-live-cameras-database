@@ -4,15 +4,18 @@
 
 The collector accepts only active camera features with real WGS84 coordinates
 and IMAGE views hosted by the official TII camera-image host.
+
+Existing Irish cameras are preserved whenever the TII API is unavailable
+or returns incomplete camera data.
 """
 
 import concurrent.futures
 import json
 import logging
-import os
 import random
 import re
 import tempfile
+import os
 import time
 
 from datetime import datetime, timezone
@@ -20,6 +23,7 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
+
 
 ROOT = Path(__file__).resolve().parents[1]
 DB_PATH = ROOT / "data" / "cameras.json"
@@ -34,7 +38,6 @@ TIMEOUT = 25
 MAX_API_SIZE = 32 * 1024 * 1024
 IMAGE_READ_SIZE = 65536
 IMAGE_WORKERS = 20
-MIN_REPLACEMENT_RATIO = 0.50
 
 # GraphQL retry settings.
 API_MAX_ATTEMPTS = 5
@@ -89,6 +92,14 @@ logging.basicConfig(
 log = logging.getLogger("ireland")
 
 
+class TemporaryTIIError(Exception):
+    """Temporary TII server-side GraphQL failure."""
+
+
+class TIIUnavailableError(Exception):
+    """TII API could not be reached after retry attempts."""
+
+
 def clean(value, fallback=""):
     if value is None:
         return fallback
@@ -131,6 +142,18 @@ def is_retryable_graphql_error(errors):
     if not isinstance(errors, list) or not errors:
         return False
 
+    temporary_messages = (
+        "server error",
+        "internal server error",
+        "service unavailable",
+        "temporarily unavailable",
+        "upstream error",
+        "gateway timeout",
+        "bad gateway",
+        "timeout",
+        "timed out",
+    )
+
     for error in errors:
         if not isinstance(error, dict):
             return False
@@ -139,18 +162,6 @@ def is_retryable_graphql_error(errors):
 
         if not message:
             return False
-
-        temporary_messages = (
-            "server error",
-            "internal server error",
-            "service unavailable",
-            "temporarily unavailable",
-            "upstream error",
-            "gateway timeout",
-            "bad gateway",
-            "timeout",
-            "timed out",
-        )
 
         if not any(item in message for item in temporary_messages):
             return False
@@ -164,7 +175,6 @@ def retry_delay(attempt):
         API_RETRY_MAX_SECONDS,
     )
 
-    # Small jitter avoids repeated synchronized requests.
     return delay + random.uniform(0, 1)
 
 
@@ -258,10 +268,6 @@ def fetch_catalog_once():
     return features
 
 
-class TemporaryTIIError(Exception):
-    """Temporary TII server-side failure."""
-
-
 def fetch_catalog():
     """Fetch TII catalog with bounded retries."""
 
@@ -269,6 +275,8 @@ def fetch_catalog():
         "Fetching TII camera catalog (maximum %d attempts)",
         API_MAX_ATTEMPTS,
     )
+
+    last_error = None
 
     for attempt in range(1, API_MAX_ATTEMPTS + 1):
 
@@ -314,6 +322,8 @@ def fetch_catalog():
 
             error_message = "Network/OS error: {}".format(exc)
 
+        last_error = error_message
+
         if attempt >= API_MAX_ATTEMPTS:
             log.error(
                 "TII catalog failed after %d attempts: %s",
@@ -321,7 +331,7 @@ def fetch_catalog():
                 error_message,
             )
 
-            raise RuntimeError(
+            raise TIIUnavailableError(
                 "TII catalog unavailable after {} attempts: {}".format(
                     attempt,
                     error_message,
@@ -341,7 +351,9 @@ def fetch_catalog():
 
         time.sleep(delay)
 
-    raise RuntimeError("Unexpected TII retry termination")
+    raise TIIUnavailableError(
+        "Unexpected TII retry termination: {}".format(last_error)
+    )
 
 
 def parse_candidates(groups):
@@ -580,85 +592,192 @@ def save_database(data):
         raise
 
 
+def get_existing_irish_cameras(cameras):
+    return [
+        camera
+        for camera in cameras
+        if (
+            isinstance(camera, dict)
+            and str(camera.get("id", "")).startswith(PREFIX)
+        )
+    ]
+
+
+def merge_irish_cameras(old_cameras, verified):
+    """
+    Merge verified cameras without deleting existing Irish records.
+
+    Matching IDs are refreshed.
+    New IDs are appended.
+    Duplicate image URLs are not added.
+    Existing records absent from the API response are retained.
+    """
+
+    merged = list(old_cameras)
+
+    id_to_index = {}
+    url_to_id = {}
+
+    for index, camera in enumerate(merged):
+
+        if not isinstance(camera, dict):
+            continue
+
+        camera_id = str(camera.get("id", "")).strip()
+
+        if camera_id:
+            id_to_index[camera_id] = index
+
+        stream_url = str(
+            camera.get("streamUrl", "")
+        ).strip().lower()
+
+        if stream_url:
+            url_to_id[stream_url] = camera_id
+
+    added = 0
+    updated = 0
+    skipped = 0
+
+    for camera in verified:
+
+        camera_id = str(camera.get("id", "")).strip()
+        stream_url = str(
+            camera.get("streamUrl", "")
+        ).strip().lower()
+
+        if not camera_id or not stream_url:
+            skipped += 1
+            continue
+
+        existing_index = id_to_index.get(camera_id)
+
+        if existing_index is not None:
+
+            existing = merged[existing_index]
+
+            if not isinstance(existing, dict):
+                skipped += 1
+                continue
+
+            # Preserve any additional fields in the existing record.
+            refreshed = dict(existing)
+            refreshed.update(camera)
+
+            if refreshed != existing:
+                merged[existing_index] = refreshed
+                updated += 1
+
+            url_to_id[stream_url] = camera_id
+            continue
+
+        existing_url_id = url_to_id.get(stream_url)
+
+        if existing_url_id:
+            skipped += 1
+            continue
+
+        merged.append(camera)
+
+        id_to_index[camera_id] = len(merged) - 1
+        url_to_id[stream_url] = camera_id
+
+        added += 1
+
+    return merged, added, updated, skipped
+
+
 def main():
     log.info(
         "Starting Ireland / TII camera collection"
     )
 
     database = load_database()
+    old_cameras = database["cameras"]
 
-    groups = fetch_catalog()
+    existing_irish = get_existing_irish_cameras(old_cameras)
+    old_count = len(existing_irish)
+
+    log.info(
+        "Existing Irish cameras in database: %d",
+        old_count,
+    )
+
+    # If TII is temporarily unavailable, retain existing records
+    # and treat the collection as a successful preservation run.
+    try:
+        groups = fetch_catalog()
+
+    except TIIUnavailableError as exc:
+
+        if old_count:
+            log.warning(
+                "%s. Keeping all %d existing Irish cameras. "
+                "No database changes will be made.",
+                exc,
+                old_count,
+            )
+            return
+
+        raise RuntimeError(
+            "TII is unavailable and no existing Irish cameras "
+            "are available to preserve."
+        ) from exc
 
     candidates = parse_candidates(groups)
 
     if not candidates:
+
+        if old_count:
+            log.warning(
+                "TII returned no valid camera candidates. "
+                "Keeping all %d existing Irish cameras.",
+                old_count,
+            )
+            return
+
         raise RuntimeError(
-            "TII returned no valid Irish camera candidates"
+            "TII returned no valid Irish camera candidates "
+            "and no existing Irish records are available."
         )
 
     verified = validate_candidates(candidates)
 
     if not verified:
-        raise RuntimeError(
-            "No TII image passed validation; database unchanged"
-        )
 
-    old_cameras = database["cameras"]
-
-    old_count = sum(
-        1
-        for camera in old_cameras
-        if (
-            isinstance(camera, dict)
-            and str(camera.get("id", "")).startswith(PREFIX)
-        )
-    )
-
-    if (
-        old_count
-        and len(verified) < old_count * MIN_REPLACEMENT_RATIO
-    ):
-        raise RuntimeError(
-            "Safety threshold failed: {} verified vs {} existing; "
-            "old Ireland records retained".format(
-                len(verified),
+        if old_count:
+            log.warning(
+                "No TII image passed validation. "
+                "Keeping all %d existing Irish cameras.",
                 old_count,
             )
-        )
+            return
 
-    retained = [
-        camera
-        for camera in old_cameras
-        if not (
-            isinstance(camera, dict)
-            and str(camera.get("id", "")).startswith(PREFIX)
-        )
-    ]
-
-    used_urls = {
-        str(camera.get("streamUrl", "")).strip().lower()
-        for camera in retained
-        if isinstance(camera, dict)
-    }
-
-    additions = []
-
-    for camera in verified:
-
-        url = camera["streamUrl"].strip().lower()
-
-        if url in used_urls:
-            continue
-
-        additions.append(camera)
-        used_urls.add(url)
-
-    if not additions:
         raise RuntimeError(
-            "All verified Irish image URLs already exist"
+            "No TII image passed validation and no existing "
+            "Irish records are available."
         )
 
-    merged = retained + additions
+    merged, added, updated, skipped = merge_irish_cameras(
+        old_cameras,
+        verified,
+    )
+
+    log.info(
+        "Irish camera merge: %d added, %d updated, %d skipped",
+        added,
+        updated,
+        skipped,
+    )
+
+    if added == 0 and updated == 0:
+
+        log.info(
+            "No new or changed Irish cameras. "
+            "Existing database records are already up to date."
+        )
+
+        return
 
     database["cameras"] = merged
     database["cameraCount"] = len(merged)
@@ -670,8 +789,15 @@ def main():
     save_database(database)
 
     log.info(
-        "Ireland update complete: %d verified cameras added",
-        len(additions),
+        "Ireland update complete: %d added, %d updated",
+        added,
+        updated,
+    )
+
+    log.info(
+        "Preserved existing Irish records. "
+        "Total Irish cameras: %d",
+        len(get_existing_irish_cameras(merged)),
     )
 
     log.info(
