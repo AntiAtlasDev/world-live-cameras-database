@@ -5,6 +5,7 @@
 import concurrent.futures
 import ipaddress
 import json
+import math
 import os
 import re
 import socket
@@ -15,8 +16,12 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.parse import urljoin, urlparse
+from urllib.request import (
+    HTTPRedirectHandler,
+    Request,
+    build_opener,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -94,7 +99,7 @@ def text(value, default=""):
 def as_float(value):
     try:
         return float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -102,6 +107,8 @@ def valid_point(lat, lon):
     return (
         lat is not None
         and lon is not None
+        and math.isfinite(lat)
+        and math.isfinite(lon)
         and -90 <= lat <= 90
         and -180 <= lon <= 180
     )
@@ -215,16 +222,65 @@ def is_public_http_or_https(url):
 
 
 # ---------------------------------------------------------
+# Safe HTTP redirects
+# ---------------------------------------------------------
+
+class SafeHTTPSRedirectHandler(HTTPRedirectHandler):
+    """
+    Validate redirect destinations before urllib follows them.
+
+    This prevents redirects to private IP addresses, localhost,
+    non-public hosts, or plain HTTP destinations.
+    """
+
+    def redirect_request(
+        self,
+        req,
+        fp,
+        code,
+        msg,
+        headers,
+        newurl
+    ):
+        target_url = urljoin(req.full_url, newurl)
+
+        if not is_public_https(target_url):
+            raise ValueError(
+                "Rejected redirect to non-public HTTPS destination"
+            )
+
+        return super().redirect_request(
+            req,
+            fp,
+            code,
+            msg,
+            headers,
+            target_url
+        )
+
+
+_HTTP_OPENER = build_opener(
+    SafeHTTPSRedirectHandler()
+)
+
+
+# ---------------------------------------------------------
 # HTTP requests
 # ---------------------------------------------------------
 
 def fetch(url, headers=None, limit=MAX_API, timeout=TIMEOUT):
-    """Fetch a public HTTPS URL and validate the redirect destination."""
+    """Fetch a public HTTPS URL and validate every redirect."""
 
     if not is_public_https(url):
         raise ValueError(
             "Rejected non-public or non-HTTPS URL"
         )
+
+    if not isinstance(limit, int) or limit <= 0:
+        raise ValueError("Invalid HTTP response size limit")
+
+    if timeout <= 0:
+        raise ValueError("Invalid HTTP timeout")
 
     request_headers = {
         "User-Agent": UA,
@@ -239,7 +295,11 @@ def fetch(url, headers=None, limit=MAX_API, timeout=TIMEOUT):
         headers=request_headers
     )
 
-    with urlopen(request, timeout=timeout) as response:
+    with _HTTP_OPENER.open(
+        request,
+        timeout=timeout
+    ) as response:
+
         final_url = response.geturl()
 
         if not is_public_https(final_url):
@@ -279,7 +339,8 @@ def image_magic(data):
         or data.startswith(b"\x89PNG\r\n\x1a\n")
         or data.startswith(b"GIF8")
         or (
-            data.startswith(b"RIFF")
+            len(data) >= 12
+            and data.startswith(b"RIFF")
             and data[8:12] == b"WEBP"
         )
     )
@@ -435,7 +496,15 @@ def validate_stream(url, declared="", allow_403=False):
             return None
 
         if kind == "MP4" or content_type.startswith("video/"):
-            return "MP4" if body else None
+            # ISO Base Media File Format normally starts with an
+            # ftyp box. Do not accept arbitrary non-empty responses.
+            if (
+                len(body) >= 8
+                and body[4:8] == b"ftyp"
+            ):
+                return "MP4"
+
+            return None
 
         if kind == "IMAGE" or content_type.startswith("image/"):
             return "IMAGE" if image_magic(body) else None
@@ -626,12 +695,13 @@ def run_parallel(items, worker, max_workers=20):
         max_workers=max(1, int(max_workers))
     ) as executor:
 
+        # executor.map preserves the original input order.
         futures = [
             executor.submit(worker, item)
             for item in items
         ]
 
-        for future in concurrent.futures.as_completed(futures):
+        for future in futures:
             try:
                 result = future.result()
 
@@ -786,6 +856,11 @@ def publish_sources(
 
     replacement_ratios = replacement_ratios or {}
 
+    if not isinstance(replacement_ratios, dict):
+        raise ValueError(
+            "Invalid replacement ratio configuration"
+        )
+
     lock_file = _acquire_database_lock()
 
     try:
@@ -827,6 +902,7 @@ def publish_sources(
                 continue
 
             valid_cameras = []
+            seen_ids = set()
 
             for camera in new_cameras:
                 if not isinstance(camera, dict):
@@ -837,6 +913,10 @@ def publish_sources(
                 if not camera_id.startswith(prefix):
                     continue
 
+                if camera_id in seen_ids:
+                    continue
+
+                seen_ids.add(camera_id)
                 valid_cameras.append(camera)
 
             if not valid_cameras:
@@ -852,9 +932,23 @@ def publish_sources(
                 if key.startswith(prefix)
             )
 
-            ratio = float(
-                replacement_ratios.get(source, 0)
-            )
+            try:
+                ratio = float(
+                    replacement_ratios.get(source, 0)
+                )
+            except (TypeError, ValueError):
+                raise ValueError(
+                    f"{source}: invalid replacement ratio"
+                )
+
+            if (
+                not math.isfinite(ratio)
+                or ratio < 0
+                or ratio > 1
+            ):
+                raise ValueError(
+                    f"{source}: replacement ratio must be between 0 and 1"
+                )
 
             if old_count and ratio > 0:
                 minimum_count = old_count * ratio
