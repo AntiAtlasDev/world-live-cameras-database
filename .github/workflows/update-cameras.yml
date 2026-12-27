@@ -33,19 +33,45 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Collect and validate cameras
+      - name: Collect Ontario cameras
+        id: collect-ontario
+        continue-on-error: true
         env:
           ONTARIO_API_KEY: ${{ secrets.ONTARIO_API_KEY }}
-          NSW_API_TOKEN: ${{ secrets.NSW_API_TOKEN }}
+        run: |
+          python scripts/collect_ontario.py
+
+      - name: Collect TfL cameras
+        id: collect-tfl
+        continue-on-error: true
+        env:
           TFL_APP_KEY: ${{ secrets.TFL_APP_KEY }}
         run: |
-          python scripts/collect_cameras.py
+          python scripts/collect_tfl.py
 
-      - name: Collect Australian cameras
-        id: collect-australia
+      - name: Collect NSW cameras
+        id: collect-nsw
         continue-on-error: true
         env:
           NSW_API_TOKEN: ${{ secrets.NSW_API_TOKEN }}
+        run: |
+          python scripts/collect_nsw.py
+
+      - name: Collect Caltrans cameras
+        id: collect-caltrans
+        continue-on-error: true
+        run: |
+          python scripts/collect_caltrans.py
+
+      - name: Collect Japan cameras
+        id: collect-japan
+        continue-on-error: true
+        run: |
+          python scripts/collect_japan.py
+
+      - name: Collect Australian cameras (Queensland)
+        id: collect-australia
+        continue-on-error: true
         run: |
           python scripts/collect_australia.py
 
@@ -140,12 +166,32 @@ jobs:
           exit 1
 
       - name: Report collection failures
-        if: steps.collect-australia.outcome == 'failure' || steps.collect-germany.outcome == 'failure' || steps.collect-finland.outcome == 'failure' || steps.collect-spain.outcome == 'failure' || steps.collect-ireland.outcome == 'failure' || steps.collect-norway.outcome == 'failure' || steps.collect-taiwan.outcome == 'failure' || steps.collect-croatia.outcome == 'failure'
+        if: always() && (steps.collect-ontario.outcome == 'failure' || steps.collect-tfl.outcome == 'failure' || steps.collect-nsw.outcome == 'failure' || steps.collect-caltrans.outcome == 'failure' || steps.collect-japan.outcome == 'failure' || steps.collect-australia.outcome == 'failure' || steps.collect-germany.outcome == 'failure' || steps.collect-finland.outcome == 'failure' || steps.collect-spain.outcome == 'failure' || steps.collect-ireland.outcome == 'failure' || steps.collect-norway.outcome == 'failure' || steps.collect-taiwan.outcome == 'failure' || steps.collect-croatia.outcome == 'failure')
         run: |
-          echo "WARNING: One or more country collectors failed."
+          echo "WARNING: One or more camera collectors failed."
+
+          if [ "${{ steps.collect-ontario.outcome }}" = "failure" ]; then
+            echo "Ontario camera collection failed."
+          fi
+
+          if [ "${{ steps.collect-tfl.outcome }}" = "failure" ]; then
+            echo "TfL camera collection failed."
+          fi
+
+          if [ "${{ steps.collect-nsw.outcome }}" = "failure" ]; then
+            echo "NSW camera collection failed."
+          fi
+
+          if [ "${{ steps.collect-caltrans.outcome }}" = "failure" ]; then
+            echo "Caltrans camera collection failed."
+          fi
+
+          if [ "${{ steps.collect-japan.outcome }}" = "failure" ]; then
+            echo "Japan camera collection failed."
+          fi
 
           if [ "${{ steps.collect-australia.outcome }}" = "failure" ]; then
-            echo "Australian camera collection failed."
+            echo "Queensland camera collection failed."
           fi
 
           if [ "${{ steps.collect-germany.outcome }}" = "failure" ]; then
