@@ -91,31 +91,67 @@ def get_metadata(camera_id):
 
     body, _, final_url = fetch(url, limit=500_000)
     root = ET.fromstring(body)
-    values = xml_values(root)
 
-    lat = (
-        values.get("coordswgs84.y")
-        or values.get("latitude")
-        or values.get("lat")
+    # MEDIPO stores the camera information in attributes
+    # of the root <camera> element.
+    camera = root if root.tag.split("}")[-1].lower() == "camera" else None
+
+    if camera is None:
+        camera = next(
+            (
+                element
+                for element in root.iter()
+                if element.tag.split("}")[-1].lower() == "camera"
+            ),
+            None,
+        )
+
+    if camera is None:
+        raise ValueError("Camera element missing from metadata XML")
+
+    camera_attributes = {
+        key.lower(): value.strip()
+        for key, value in camera.attrib.items()
+    }
+
+    # Actual MEDIPO format:
+    # <coords-wgs84 x="48.96219" y="17.04392"/>
+    coords = next(
+        (
+            element
+            for element in camera.iter()
+            if element.tag.split("}")[-1].lower() == "coords-wgs84"
+        ),
+        None,
     )
-    lon = (
-        values.get("coordswgs84.x")
-        or values.get("longitude")
-        or values.get("lon")
-    )
+
+    if coords is None:
+        raise ValueError("WGS84 coordinates missing")
+
+    coords_attributes = {
+        key.lower(): value.strip()
+        for key, value in coords.attrib.items()
+    }
+
+    lat = coords_attributes.get("x")
+    lon = coords_attributes.get("y")
 
     if not lat or not lon:
-        raise ValueError("GPS coordinates missing")
+        raise ValueError("WGS84 coordinate attributes missing")
 
-    lat = float(lat.replace(",", "."))
-    lon = float(lon.replace(",", "."))
+    lat = float(lat.replace(",", "").strip())
+    lon = float(lon.replace(",", "").strip())
 
     if not (-90 <= lat <= 90 and -180 <= lon <= 180):
         raise ValueError("Invalid GPS coordinates")
 
-    road = values.get("camera.roadname", "")
-    name = values.get("camera.name", "")
-    direction = values.get("camera.defaultviewdirection", "")
+    # MEDIPO metadata attributes.
+    road = camera_attributes.get("road-name", "")
+    name = camera_attributes.get("name", "")
+    direction = (
+        camera_attributes.get("default-view-direction", "")
+        or camera_attributes.get("actual-view-direction", "")
+    )
 
     title = " ".join(
         part for part in (road, name) if part
