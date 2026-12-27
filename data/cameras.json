@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-26T22:48:13.116351+00:00",
+  "generatedAt": "2026-12-27T05:17:00.850811+00:00",
   "cameraCount": 12064,
   "cameras": [
     {
@@ -39987,20 +39987,6 @@
       "imageUpdateIntervalMinutes": 2
     },
     {
-      "id": "japan_rivers_1555",
-      "name": "番匠川",
-      "country": "Japan",
-      "city": "Japan",
-      "category": "River",
-      "streamUrl": "http://www.qsr.mlit.go.jp/saiki/cctv/img/cctv_vga_009.jpg?1453079717911",
-      "latitude": 32.95342090000006,
-      "longitude": 131.88057590000005,
-      "streamType": "IMAGE",
-      "attribution": "Japan CCD Camera ViewMap",
-      "sourceUrl": "https://services.arcgis.com/wlVTGRSYTzAbjjiC/ArcGIS/rest/services/CCD_Camera_ViewMap/FeatureServer/2",
-      "imageUpdateIntervalMinutes": 2
-    },
-    {
       "id": "japan_rivers_1556",
       "name": "番匠川",
       "country": "Japan",
@@ -62073,6 +62059,20 @@
       "streamUrl": "https://cwwp2.dot.ca.gov/data/d7/cctv/image/i512grandevistaave/i512grandevistaave.jpg",
       "latitude": 34.026042,
       "longitude": -118.2068,
+      "streamType": "IMAGE",
+      "attribution": "Caltrans",
+      "sourceUrl": "https://cwwp2.dot.ca.gov/documentation/cctv/cctv.htm",
+      "imageUpdateIntervalMinutes": 5
+    },
+    {
+      "id": "caltrans_d12_82",
+      "name": "Brea",
+      "country": "United States",
+      "city": "Brea",
+      "category": "Traffic",
+      "streamUrl": "https://cwwp2.dot.ca.gov/data/d12/cctv/image/sr5782lambertstreet/sr5782lambertstreet.jpg",
+      "latitude": 33.92561,
+      "longitude": -117.87992,
       "streamType": "IMAGE",
       "attribution": "Caltrans",
       "sourceUrl": "https://cwwp2.dot.ca.gov/documentation/cctv/cctv.htm",
@@ -164223,20 +164223,6 @@
       "imageUpdateIntervalMinutes": 3
     },
     {
-      "id": "es_dgt_169628",
-      "name": "A-357 - MÁLAGA PK 47.55",
-      "country": "Spain",
-      "city": "MÁLAGA",
-      "category": "Traffic",
-      "streamUrl": "https://etraffic.dgt.es/camarasEtraffic/169628.jpg",
-      "latitude": 36.719757,
-      "longitude": -4.692211,
-      "streamType": "IMAGE",
-      "attribution": "Dirección General de Tráfico (DGT), Spain",
-      "sourceUrl": "https://nap.dgt.es/datex2/v3/dgt/DevicePublication/camaras_datex2_v37.xml",
-      "imageUpdateIntervalMinutes": 3
-    },
-    {
       "id": "es_dgt_1695",
       "name": "A-4 - TOLEDO PK 58.2",
       "country": "Spain",
@@ -165701,6 +165687,20 @@
       "streamUrl": "https://etraffic.dgt.es/camarasEtraffic/183291.jpg",
       "latitude": 43.304035,
       "longitude": -8.269929,
+      "streamType": "IMAGE",
+      "attribution": "Dirección General de Tráfico (DGT), Spain",
+      "sourceUrl": "https://nap.dgt.es/datex2/v3/dgt/DevicePublication/camaras_datex2_v37.xml",
+      "imageUpdateIntervalMinutes": 3
+    },
+    {
+      "id": "es_dgt_166912",
+      "name": "N-620 - SALAMANCA PK 350.8",
+      "country": "Spain",
+      "city": "SALAMANCA",
+      "category": "Traffic",
+      "streamUrl": "https://etraffic.dgt.es/camarasEtraffic/166912.jpg",
+      "latitude": 40.6016,
+      "longitude": -6.8177,
       "streamType": "IMAGE",
       "attribution": "Dirección General de Tráfico (DGT), Spain",
       "sourceUrl": "https://nap.dgt.es/datex2/v3/dgt/DevicePublication/camaras_datex2_v37.xml",
