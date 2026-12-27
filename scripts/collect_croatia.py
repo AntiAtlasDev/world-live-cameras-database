@@ -27,7 +27,6 @@ from urllib.request import Request, urlopen
 
 
 ROOT = Path(__file__).resolve().parents[1]
-
 DATABASE_FILE = ROOT / "data" / "cameras.json"
 
 FEED_URL = (
@@ -44,8 +43,8 @@ SOURCE_URL = (
 COUNTRY = "Croatia"
 ATTRIBUTION = "HAK / Croatian National Access Point"
 
-REQUEST_TIMEOUT = 25
-MAX_RETRIES = 4
+REQUEST_TIMEOUT = 60
+MAX_RETRIES = 5
 MAX_WORKERS = 24
 
 MIN_VERIFIED_CAMERAS = 5
@@ -80,7 +79,7 @@ def child_text(element, wanted_name):
 
 
 def download_url(url, timeout=REQUEST_TIMEOUT):
-    """Download a URL with retries."""
+    """Download a URL with extended timeout and retries."""
     last_error = None
 
     for attempt in range(1, MAX_RETRIES + 1):
@@ -89,7 +88,11 @@ def download_url(url, timeout=REQUEST_TIMEOUT):
                 url,
                 headers={
                     "User-Agent": USER_AGENT,
-                    "Accept": "*/*",
+                    "Accept": (
+                        "application/rss+xml, "
+                        "application/xml, text/xml, */*"
+                    ),
+                    "Connection": "close",
                 },
             )
 
@@ -101,25 +104,34 @@ def download_url(url, timeout=REQUEST_TIMEOUT):
                         f"Unexpected HTTP status: {status}"
                     )
 
-                return response.read()
+                data = response.read()
+
+                if not data:
+                    raise RuntimeError(
+                        "HAK feed returned an empty response."
+                    )
+
+                return data
 
         except Exception as exc:
             last_error = exc
 
             if attempt < MAX_RETRIES:
-                delay = 2 ** attempt
+                delay = min(3 * (2 ** (attempt - 1)), 30)
+
                 log.warning(
-                    "Request attempt %s/%s failed: %s. "
+                    "HAK request attempt %s/%s failed: %s. "
                     "Retrying in %s seconds.",
                     attempt,
                     MAX_RETRIES,
                     exc,
                     delay,
                 )
+
                 time.sleep(delay)
 
     raise RuntimeError(
-        f"Download failed after {MAX_RETRIES} attempts: "
+        f"HAK feed download failed after {MAX_RETRIES} attempts: "
         f"{last_error}"
     )
 
@@ -183,10 +195,11 @@ def parse_feed(xml_data):
     """Parse HAK GeoRSS and return camera candidates."""
     try:
         root = ET.fromstring(xml_data)
+
     except ET.ParseError as exc:
         raise RuntimeError(
             f"Invalid HAK GeoRSS XML: {exc}"
-        )
+        ) from exc
 
     candidates = []
     seen_ids = set()
@@ -199,8 +212,7 @@ def parse_feed(xml_data):
         camera_id = child_text(item, "ID")
 
         if not camera_id:
-            guid = child_text(item, "guid")
-            camera_id = guid
+            camera_id = child_text(item, "guid")
 
         if not camera_id:
             continue
@@ -276,6 +288,7 @@ def verify_camera(camera):
             headers={
                 "User-Agent": USER_AGENT,
                 "Accept": "image/jpeg,image/*,*/*",
+                "Connection": "close",
             },
         )
 
@@ -377,7 +390,7 @@ def load_database():
     except Exception as exc:
         raise RuntimeError(
             f"Could not read camera database: {exc}"
-        )
+        ) from exc
 
     if not isinstance(data, dict):
         raise RuntimeError(
@@ -535,7 +548,6 @@ def update_database(new_cameras):
 
 def main():
     log.info("Starting Croatia camera collection...")
-
     log.info("Downloading official HAK GeoRSS feed...")
 
     try:
@@ -573,7 +585,7 @@ def main():
         )
 
     except Exception as exc:
-        log.error(
+        log.exception(
             "Croatia collection failed: %s",
             exc
         )
@@ -582,8 +594,7 @@ def main():
             "Existing Croatian records remain unchanged."
         )
 
-        # Collection failures are reported in the log,
-        # without terminating the entire workflow.
+        raise SystemExit(1) from exc
 
 
 if __name__ == "__main__":
