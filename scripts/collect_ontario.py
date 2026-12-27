@@ -10,26 +10,21 @@ from camera_common import (
     log,
     make_camera,
     publish_sources,
+    run_parallel,
     text,
-    run_parallel
 )
-
 
 API_URL = "https://511on.ca/api/v2/get/cameras"
 SOURCE_URL = "https://511on.ca/developers/doc"
 
-IMAGE_WORKERS = 20
-
-SOURCE = "ontario"
+MAX_WORKERS = 20
 
 
 def collect_ontario():
     key = os.getenv("ONTARIO_API_KEY", "").strip()
 
     if not key:
-        raise RuntimeError(
-            "ONTARIO_API_KEY secret is missing"
-        )
+        raise RuntimeError("ONTARIO_API_KEY secret is missing")
 
     url = (
         API_URL
@@ -53,20 +48,19 @@ def collect_ontario():
 
         views = camera.get("Views") or []
 
+        if not isinstance(views, list):
+            continue
+
         view = next(
             (
-                item for item in views
-                if (
-                    isinstance(item, dict)
-                    and text(item.get("Url")).startswith("https://")
-                    and text(
-                        item.get("Status"),
-                        "enabled"
-                    ).lower() not in (
-                        "disabled",
-                        "offline"
-                    )
-                )
+                item
+                for item in views
+                if isinstance(item, dict)
+                and text(item.get("Url")).startswith("https://")
+                and text(
+                    item.get("Status"),
+                    "enabled"
+                ).lower() not in ("disabled", "offline")
             ),
             None
         )
@@ -81,60 +75,67 @@ def collect_ontario():
 
         candidates.append({
             "id": camera_id,
-            "name": (
+            "name": text(
                 camera.get("Location")
-                or camera.get("Roadway")
-                or f"Ontario Camera {camera_id}"
+                or camera.get("Roadway"),
+                f"Ontario Camera {camera_id}"
             ),
-            "city": camera.get("Roadway") or "Ontario",
-            "url": view.get("Url"),
-            "lat": camera.get("Latitude"),
-            "lon": camera.get("Longitude")
+            "city": text(
+                camera.get("Roadway"),
+                "Ontario"
+            ),
+            "url": text(view.get("Url")),
+            "latitude": camera.get("Latitude"),
+            "longitude": camera.get("Longitude")
         })
 
     log(
-        f"Ontario 511: {len(candidates)} camera candidates; "
-        f"validating with {IMAGE_WORKERS} workers"
+        f"Ontario 511: {len(candidates)} camera candidates received"
     )
 
     def validate(candidate):
         return make_camera(
-            SOURCE,
-            candidate["id"],
-            candidate["name"],
-            "Canada",
-            candidate["city"],
-            "Traffic",
-            candidate["url"],
-            candidate["lat"],
-            candidate["lon"],
-            SOURCE_URL,
+            source="ontario",
+            camera_id=candidate["id"],
+            name=candidate["name"],
+            country="Canada",
+            city=candidate["city"],
+            category="Traffic",
+            url=candidate["url"],
+            lat=candidate["latitude"],
+            lon=candidate["longitude"],
+            source_url=SOURCE_URL,
             declared="IMAGE",
             interval=2,
             allow_403=True
         )
 
-    result = run_parallel(
+    cameras = run_parallel(
         candidates,
         validate,
-        max_workers=IMAGE_WORKERS
+        max_workers=MAX_WORKERS
     )
 
-    unverified = sum(
+    cameras = [
+        camera for camera in cameras
+        if camera is not None
+    ]
+
+    unverified_count = sum(
         1
-        for camera in result
+        for camera in cameras
         if camera.get("validationStatus") == "unverified_403"
     )
 
-    verified = len(result) - unverified
+    verified_count = len(cameras) - unverified_count
 
     log(
-        f"Ontario 511: {verified} verified; "
-        f"{unverified} retained but unverified after HTTP 403; "
-        f"{len(result)} total accepted"
+        f"Ontario 511: {verified_count} verified; "
+        f"{unverified_count} retained but unverified after HTTP 403; "
+        f"{len(cameras)} total accepted"
     )
 
-    return result
+    return cameras
 
 
 def main():
@@ -142,17 +143,16 @@ def main():
         cameras = collect_ontario()
 
         publish_sources({
-            SOURCE: cameras
+            "ontario": cameras
         })
 
         return 0
 
     except Exception as exc:
         log(
-            "Ontario collection failed; "
+            f"Ontario collection failed; "
             f"previous records preserved: {exc}"
         )
-
         return 1
 
 
