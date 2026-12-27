@@ -1,3 +1,4 @@
+
 name: Update camera database
 
 on:
@@ -15,6 +16,7 @@ concurrency:
 jobs:
   update-cameras:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
 
     steps:
       - name: Checkout repository
@@ -189,11 +191,46 @@ jobs:
           python scripts/collect_morocco.py
 
       - name: Validate camera database
+        id: validate-database
         run: |
           python -m json.tool data/cameras.json > /dev/null
-          echo "Camera database JSON is valid."
+
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          path = Path("data/cameras.json")
+
+          with path.open("r", encoding="utf-8") as file:
+              data = json.load(file)
+
+          cameras = data.get("cameras")
+
+          if not isinstance(cameras, list):
+              raise SystemExit("Invalid database: cameras must be a list")
+
+          ids = [
+              camera.get("id")
+              for camera in cameras
+              if isinstance(camera, dict)
+          ]
+
+          if len(ids) != len(cameras):
+              raise SystemExit("Invalid database: malformed camera record")
+
+          if len(ids) != len(set(ids)):
+              raise SystemExit("Invalid database: duplicate camera IDs")
+
+          if data.get("cameraCount") != len(cameras):
+              raise SystemExit(
+                  "Invalid database: cameraCount does not match cameras"
+              )
+
+          print(f"Camera database JSON is valid: {len(cameras)} cameras.")
+          PY
 
       - name: Commit and push updated database
+        id: commit-database
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -237,9 +274,47 @@ jobs:
           exit 1
 
       - name: Report collection failures
-        if: always() && (steps.collect-ontario.outcome == 'failure' || steps.collect-tfl.outcome == 'failure' || steps.collect-nsw.outcome == 'failure' || steps.collect-caltrans.outcome == 'failure' || steps.collect-japan.outcome == 'failure' || steps.collect-australia.outcome == 'failure' || steps.collect-germany.outcome == 'failure' || steps.collect-finland.outcome == 'failure' || steps.collect-spain.outcome == 'failure' || steps.collect-france.outcome == 'failure' || steps.collect-ireland.outcome == 'failure' || steps.collect-norway.outcome == 'failure' || steps.collect-taiwan.outcome == 'failure' || steps.collect-croatia.outcome == 'failure' || steps.collect-poland.outcome == 'failure' || steps.collect-iceland.outcome == 'failure' || steps.collect-estonia.outcome == 'failure' || steps.collect-singapore.outcome == 'failure' || steps.collect-switzerland.outcome == 'failure' || steps.collect-quebec.outcome == 'failure' || steps.collect-hongkong.outcome == 'failure' || steps.collect-madrid.outcome == 'failure' || steps.collect-vitoria.outcome == 'failure' || steps.collect-czech.outcome == 'failure' || steps.collect-morocco.outcome == 'failure')
+        if: >-
+          always() &&
+          (
+            steps.validate-database.outcome == 'failure' ||
+            steps.commit-database.outcome == 'failure' ||
+            steps.collect-ontario.outcome == 'failure' ||
+            steps.collect-tfl.outcome == 'failure' ||
+            steps.collect-nsw.outcome == 'failure' ||
+            steps.collect-caltrans.outcome == 'failure' ||
+            steps.collect-japan.outcome == 'failure' ||
+            steps.collect-australia.outcome == 'failure' ||
+            steps.collect-germany.outcome == 'failure' ||
+            steps.collect-finland.outcome == 'failure' ||
+            steps.collect-spain.outcome == 'failure' ||
+            steps.collect-france.outcome == 'failure' ||
+            steps.collect-ireland.outcome == 'failure' ||
+            steps.collect-norway.outcome == 'failure' ||
+            steps.collect-taiwan.outcome == 'failure' ||
+            steps.collect-croatia.outcome == 'failure' ||
+            steps.collect-poland.outcome == 'failure' ||
+            steps.collect-iceland.outcome == 'failure' ||
+            steps.collect-estonia.outcome == 'failure' ||
+            steps.collect-singapore.outcome == 'failure' ||
+            steps.collect-switzerland.outcome == 'failure' ||
+            steps.collect-quebec.outcome == 'failure' ||
+            steps.collect-hongkong.outcome == 'failure' ||
+            steps.collect-madrid.outcome == 'failure' ||
+            steps.collect-vitoria.outcome == 'failure' ||
+            steps.collect-czech.outcome == 'failure' ||
+            steps.collect-morocco.outcome == 'failure'
+          )
         run: |
-          echo "WARNING: One or more camera collectors failed."
+          echo "WARNING: One or more workflow steps failed."
+
+          if [ "${{ steps.validate-database.outcome }}" = "failure" ]; then
+            echo "::error::Camera database validation failed."
+          fi
+
+          if [ "${{ steps.commit-database.outcome }}" = "failure" ]; then
+            echo "::error::Camera database commit or push failed."
+          fi
 
           if [ "${{ steps.collect-ontario.outcome }}" = "failure" ]; then
             echo "Ontario camera collection failed."
@@ -341,5 +416,4 @@ jobs:
             echo "Morocco camera collection failed."
           fi
 
-          echo "The database was validated and committed if changes were available."
           exit 1
