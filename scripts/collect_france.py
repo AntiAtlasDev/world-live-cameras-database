@@ -3,6 +3,8 @@
 """Collect verified public CRITER traffic cameras from Lyon, France."""
 
 import re
+import time
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 
 from camera_common import (
@@ -42,6 +44,20 @@ MAX_WORKERS = 12
 MIN_VERIFIED_CAMERAS = 5
 MIN_REPLACEMENT_RATIO = 0.50
 IMAGE_INTERVAL = 1
+
+CATALOG_TIMEOUT = 90
+CATALOG_ATTEMPTS = 4
+CATALOG_RETRY_DELAYS = (5, 15, 30)
+
+RETRYABLE_HTTP_CODES = {
+    408,
+    425,
+    429,
+    500,
+    502,
+    503,
+    504,
+}
 
 
 def safe_id(value):
@@ -109,7 +125,8 @@ def parse_candidate(feature):
 
     if (
         parsed.scheme.lower() != "https"
-        or parsed.hostname != "download.data.grandlyon.com"
+        or (parsed.hostname or "").lower()
+        != "download.data.grandlyon.com"
         or not parsed.path.lower().endswith((".jpg", ".jpeg"))
     ):
         return None
@@ -126,10 +143,59 @@ def parse_candidate(feature):
     }
 
 
-def collect_catalog():
-    log("France: downloading official Lyon CRITER catalog")
+def download_catalog():
+    last_error = None
 
-    payload = fetch_json(CATALOG_URL)
+    for attempt in range(1, CATALOG_ATTEMPTS + 1):
+        try:
+            log(
+                "France: downloading Lyon CRITER catalog "
+                f"(attempt {attempt}/{CATALOG_ATTEMPTS}, "
+                f"timeout={CATALOG_TIMEOUT}s)"
+            )
+
+            return fetch_json(
+                CATALOG_URL,
+                timeout=CATALOG_TIMEOUT,
+            )
+
+        except HTTPError as exc:
+            last_error = exc
+
+            if exc.code not in RETRYABLE_HTTP_CODES:
+                raise
+
+            log(
+                "France: temporary catalog HTTP error "
+                f"{exc.code} on attempt {attempt}"
+            )
+
+        except (URLError, TimeoutError, OSError) as exc:
+            last_error = exc
+
+            log(
+                "France: catalog connection failed "
+                f"on attempt {attempt}: {str(exc)[:200]}"
+            )
+
+        if attempt < CATALOG_ATTEMPTS:
+            delay = CATALOG_RETRY_DELAYS[attempt - 1]
+
+            log(
+                f"France: retrying catalog download in {delay}s"
+            )
+
+            time.sleep(delay)
+
+    raise RuntimeError(
+        "France: Lyon CRITER catalog download failed "
+        f"after {CATALOG_ATTEMPTS} attempts: "
+        f"{str(last_error)[:250]}"
+    )
+
+
+def collect_catalog():
+    payload = download_catalog()
 
     if not isinstance(payload, dict):
         raise ValueError(
