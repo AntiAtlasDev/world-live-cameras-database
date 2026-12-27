@@ -39,7 +39,8 @@ PREFIX = {
     "tfl": "tfl_",
     "nsw": "nsw_",
     "japan_roads": "japan_roads_",
-    "japan_rivers": "japan_rivers_"
+    "japan_rivers": "japan_rivers_",
+    "iceland": "iceland_"
 }
 
 ATTRIBUTION = {
@@ -48,7 +49,8 @@ ATTRIBUTION = {
     "tfl": "Transport for London",
     "nsw": "Transport for NSW",
     "japan_roads": "Japan CCD Camera ViewMap",
-    "japan_rivers": "Japan CCD Camera ViewMap"
+    "japan_rivers": "Japan CCD Camera ViewMap",
+    "iceland": "Vegagerðin"
 }
 
 _dns_cache = {}
