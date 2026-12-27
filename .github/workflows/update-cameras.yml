@@ -1,4 +1,3 @@
-
 name: Update camera database
 
 on:
@@ -117,6 +116,12 @@ jobs:
         run: |
           python scripts/collect_croatia.py
 
+      - name: Collect Polish cameras
+        id: collect-poland
+        continue-on-error: true
+        run: |
+          python scripts/collect_poland.py
+
       - name: Validate camera database
         run: |
           python -m json.tool data/cameras.json > /dev/null
@@ -166,7 +171,7 @@ jobs:
           exit 1
 
       - name: Report collection failures
-        if: always() && (steps.collect-ontario.outcome == 'failure' || steps.collect-tfl.outcome == 'failure' || steps.collect-nsw.outcome == 'failure' || steps.collect-caltrans.outcome == 'failure' || steps.collect-japan.outcome == 'failure' || steps.collect-australia.outcome == 'failure' || steps.collect-germany.outcome == 'failure' || steps.collect-finland.outcome == 'failure' || steps.collect-spain.outcome == 'failure' || steps.collect-ireland.outcome == 'failure' || steps.collect-norway.outcome == 'failure' || steps.collect-taiwan.outcome == 'failure' || steps.collect-croatia.outcome == 'failure')
+        if: always() && (steps.collect-ontario.outcome == 'failure' || steps.collect-tfl.outcome == 'failure' || steps.collect-nsw.outcome == 'failure' || steps.collect-caltrans.outcome == 'failure' || steps.collect-japan.outcome == 'failure' || steps.collect-australia.outcome == 'failure' || steps.collect-germany.outcome == 'failure' || steps.collect-finland.outcome == 'failure' || steps.collect-spain.outcome == 'failure' || steps.collect-ireland.outcome == 'failure' || steps.collect-norway.outcome == 'failure' || steps.collect-taiwan.outcome == 'failure' || steps.collect-croatia.outcome == 'failure' || steps.collect-poland.outcome == 'failure')
         run: |
           echo "WARNING: One or more camera collectors failed."
 
@@ -220,6 +225,10 @@ jobs:
 
           if [ "${{ steps.collect-croatia.outcome }}" = "failure" ]; then
             echo "Croatian camera collection failed."
+          fi
+
+          if [ "${{ steps.collect-poland.outcome }}" = "failure" ]; then
+            echo "Polish camera collection failed."
           fi
 
           echo "The database was validated and committed if changes were available."
