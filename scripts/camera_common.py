@@ -47,6 +47,7 @@ PREFIX = {
     "singapore": "singapore_",
     "switzerland": "switzerland_",
     "quebec": "quebec_",
+    "hong_kong": "hong_kong_",
 }
 
 ATTRIBUTION = {
@@ -63,6 +64,7 @@ ATTRIBUTION = {
     "singapore": "Land Transport Authority (LTA), data.gov.sg",
     "switzerland": "Canton de Genève – SITG",
     "quebec": "Ministère des Transports et de la Mobilité durable – Québec 511",
+    "hong_kong": "Transport Department, Hong Kong SAR Government – DATA.GOV.HK",
 }
 
 _dns_cache = {}
