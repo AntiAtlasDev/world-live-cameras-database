@@ -10,7 +10,7 @@ import time
 import xml.etree.ElementTree as ET
 
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 from camera_common import (
     fetch,
@@ -35,6 +35,11 @@ IMAGE_READ_SIZE = 65536
 MIN_REPLACEMENT_RATIO = 0.50
 
 USER_AGENT = "WorldLiveCamerasDatabase/1.4"
+
+ALLOWED_IMAGE_HOSTS = {
+    "mc30.es",
+    "www.mc30.es",
+}
 
 logging.basicConfig(
     level=logging.INFO,
@@ -72,7 +77,6 @@ def get_text(element, *tags):
         if value:
             return value
 
-        # Some XML feeds may expose values as attributes.
         for attribute_value in node.attrib.values():
             value = normalize_text(attribute_value)
 
@@ -99,9 +103,29 @@ def find_descendant(element, *tags):
     return None
 
 
-def valid_image_url(url):
+def normalize_image_url(url):
+    """
+    Normalize official Madrid image URLs.
+
+    The XML supplies URLs without a scheme, for example:
+    www.mc30.es/xml-data/imagenes_camaras/camera.jpg
+    """
+    value = normalize_text(url)
+
+    if not value:
+        return ""
+
+    if value.startswith("//"):
+        value = "https:" + value
+
+    elif value.lower().startswith("www.mc30.es/"):
+        value = "https://" + value
+
+    elif value.lower().startswith("mc30.es/"):
+        value = "https://" + value
+
     try:
-        parsed = urlparse(url)
+        parsed = urlparse(value)
 
         if (
             parsed.scheme.lower() != "https"
@@ -109,9 +133,35 @@ def valid_image_url(url):
             or parsed.username
             or parsed.password
         ):
+            return ""
+
+        hostname = parsed.hostname.lower()
+
+        if hostname not in ALLOWED_IMAGE_HOSTS:
+            return ""
+
+        if not parsed.path.lower().endswith((".jpg", ".jpeg")):
+            return ""
+
+        normalized = urlunparse(parsed._replace(
+            scheme="https",
+            netloc=hostname,
+        ))
+
+        return normalized
+
+    except Exception:
+        return ""
+
+
+def valid_image_url(url):
+    try:
+        normalized = normalize_image_url(url)
+
+        if not normalized:
             return False
 
-        return is_public_https(url)
+        return is_public_https(normalized)
 
     except Exception:
         return False
@@ -165,7 +215,7 @@ def fetch_catalog():
             if (
                 parsed_final_url.scheme.lower() != "https"
                 or not parsed_final_url.hostname
-                or parsed_final_url.hostname.lower() != "mc30.es"
+                or parsed_final_url.hostname.lower() not in ALLOWED_IMAGE_HOSTS
             ):
                 raise RuntimeError(
                     "Unexpected catalog redirect: {}".format(
@@ -278,7 +328,6 @@ def parse_coordinates(element):
     ):
         return None, None
 
-    # Madrid metropolitan area.
     if not (
         40.0 <= latitude <= 40.8
         and -4.2 <= longitude <= -3.2
@@ -321,7 +370,6 @@ def parse_catalog(root):
         return cameras
 
     missing_coordinates = 0
-    invalid_coordinates = 0
     missing_names = 0
     missing_urls = 0
     invalid_urls = 0
@@ -346,8 +394,6 @@ def parse_catalog(root):
             missing_names += 1
             continue
 
-        # Fichero contains a file name, not the image URL.
-        # URL is the documented field containing the address.
         image_url = get_text(
             element,
             "URL",
@@ -359,9 +405,9 @@ def parse_catalog(root):
             missing_urls += 1
             continue
 
-        image_url = image_url.strip()
+        image_url = normalize_image_url(image_url)
 
-        if not valid_image_url(image_url):
+        if not image_url or not valid_image_url(image_url):
             invalid_urls += 1
             continue
 
