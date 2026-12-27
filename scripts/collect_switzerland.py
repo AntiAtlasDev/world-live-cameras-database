@@ -1,7 +1,8 @@
 
 #!/usr/bin/env python3
-"""Collect Geneva traffic cameras from the official SITG ArcGIS service."""
+"""Collect Geneva real-time traffic cameras from the official SITG service."""
 
+import concurrent.futures
 import logging
 import time
 from urllib.parse import urlencode, urlparse
@@ -15,21 +16,26 @@ from camera_common import (
 
 SOURCE = "switzerland"
 
+# Current official real-time SITG camera layer.
 API_URL = (
-    "https://vector.sitg.ge.ch/arcgis/rest/services/"
-    "Hosted/INFOMOB_CAMERA/FeatureServer/0/query"
+    "https://ge.ch/terags/rest/services/"
+    "SITG/INFOMOB_CAMERA_TEMPS_REEL/MapServer/0/query"
 )
 
 SOURCE_URL = (
-    "https://vector.sitg.ge.ch/arcgis/rest/services/"
-    "Hosted/INFOMOB_CAMERA/FeatureServer/0"
+    "https://ge.ch/terags/rest/services/"
+    "SITG/INFOMOB_CAMERA_TEMPS_REEL/MapServer/0"
 )
 
-TIMEOUT = 45
+TIMEOUT = 90
+MAX_ATTEMPTS = 4
+RETRY_DELAYS = (5, 15, 30)
+
 PAGE_SIZE = 1000
 MAX_PAGES = 10
-IMAGE_INTERVAL = 1
+MAX_WORKERS = 6
 
+IMAGE_INTERVAL = 1
 MIN_REPLACEMENT_RATIO = 0.50
 
 logging.basicConfig(
@@ -49,8 +55,48 @@ def clean(value, fallback=""):
     return value or fallback
 
 
+def fetch_json_retry(url):
+    """Retry temporary SITG network errors with increasing delays."""
+
+    last_error = None
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            return fetch_json(
+                url,
+                timeout=TIMEOUT,
+            )
+
+        except Exception as exc:
+            last_error = exc
+
+            log.warning(
+                "SITG request attempt %d/%d failed: %s",
+                attempt,
+                MAX_ATTEMPTS,
+                str(exc)[:180],
+            )
+
+            if attempt < MAX_ATTEMPTS:
+                delay = RETRY_DELAYS[attempt - 1]
+
+                log.info(
+                    "Retrying SITG request in %d seconds",
+                    delay,
+                )
+
+                time.sleep(delay)
+
+    raise RuntimeError(
+        "SITG request failed after {} attempts: {}".format(
+            MAX_ATTEMPTS,
+            str(last_error)[:200],
+        )
+    )
+
+
 def normalize_image_url(value):
-    """Accept only direct HTTPS image URLs."""
+    """Accept only absolute HTTPS camera image URLs."""
 
     value = clean(value)
 
@@ -59,24 +105,18 @@ def normalize_image_url(value):
 
     parsed = urlparse(value)
 
-    if parsed.scheme != "https":
-        return None
-
-    if not parsed.hostname:
-        return None
-
-    if parsed.username or parsed.password:
-        return None
-
-    if parsed.port not in (None, 443):
-        return None
-
-    if parsed.query or parsed.fragment:
-        return None
-
-    if not parsed.path.lower().endswith(
-        (".jpg", ".jpeg", ".png", ".webp")
+    if (
+        parsed.scheme.lower() != "https"
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
     ):
+        return None
+
+    try:
+        if parsed.port not in (None, 443):
+            return None
+    except ValueError:
         return None
 
     return value
@@ -85,10 +125,7 @@ def normalize_image_url(value):
 def fetch_page(offset):
     params = {
         "where": "1=1",
-        "outFields": (
-            "OBJECTID,nom,direction_aller,direction_retour,"
-            "image_aller,image_retour"
-        ),
+        "outFields": "OBJECTID,NOM,DIRECTION,IMAGE",
         "returnGeometry": "true",
         "outSR": "4326",
         "resultOffset": offset,
@@ -99,13 +136,12 @@ def fetch_page(offset):
 
     url = API_URL + "?" + urlencode(params)
 
-    result = fetch_json(
-        url,
-        timeout=TIMEOUT,
-    )
+    result = fetch_json_retry(url)
 
     if not isinstance(result, dict):
-        raise RuntimeError("Invalid SITG ArcGIS response")
+        raise RuntimeError(
+            "Invalid SITG ArcGIS response"
+        )
 
     if result.get("error"):
         raise RuntimeError(
@@ -123,13 +159,14 @@ def fetch_page(offset):
 
 
 def fetch_catalog():
-    log.info("Fetching Geneva traffic camera catalog")
+    log.info(
+        "Fetching official Geneva real-time camera catalog"
+    )
 
     all_features = []
     seen = set()
 
     for page in range(MAX_PAGES):
-
         offset = page * PAGE_SIZE
 
         features = fetch_page(offset)
@@ -141,7 +178,6 @@ def fetch_catalog():
         )
 
         for feature in features:
-
             if not isinstance(feature, dict):
                 continue
 
@@ -167,11 +203,11 @@ def fetch_catalog():
 
     if not all_features:
         raise RuntimeError(
-            "SITG returned no camera records"
+            "SITG returned no real-time camera records"
         )
 
     log.info(
-        "Total SITG camera records: %d",
+        "Total SITG real-time camera records: %d",
         len(all_features),
     )
 
@@ -179,84 +215,84 @@ def fetch_catalog():
 
 
 def parse_feature(feature):
+    if not isinstance(feature, dict):
+        return None
+
     attributes = feature.get("attributes") or {}
     geometry = feature.get("geometry") or {}
 
     object_id = attributes.get("OBJECTID")
 
     if object_id is None:
-        return []
+        return None
 
     name = clean(
-        attributes.get("nom"),
+        attributes.get("NOM"),
         "Geneva Traffic Camera",
     )
+
+    direction = clean(
+        attributes.get("DIRECTION")
+    )
+
+    raw_image = attributes.get("IMAGE")
+    image_url = normalize_image_url(raw_image)
+
+    if not image_url:
+        return None
 
     try:
         latitude = float(geometry["y"])
         longitude = float(geometry["x"])
-
     except (KeyError, TypeError, ValueError):
-        return []
+        return None
 
     # Geneva geographic bounds.
     if not (
         5.9 <= longitude <= 6.6
         and 46.0 <= latitude <= 46.5
     ):
-        return []
+        return None
 
-    views = []
+    if direction:
+        name += " - " + direction
 
-    directions = (
-        (
-            "aller",
-            attributes.get("direction_aller"),
-            attributes.get("image_aller"),
-        ),
-        (
-            "retour",
-            attributes.get("direction_retour"),
-            attributes.get("image_retour"),
-        ),
-    )
-
-    for suffix, direction, raw_url in directions:
-
-        image_url = normalize_image_url(raw_url)
-
-        if not image_url:
-            continue
-
-        direction = clean(direction)
-
-        camera_name = name
-
-        if direction:
-            camera_name += " - " + direction
-        else:
-            camera_name += " - " + suffix.capitalize()
-
-        views.append({
-            "id": "{}_{}".format(object_id, suffix),
-            "name": camera_name,
-            "url": image_url,
-            "latitude": latitude,
-            "longitude": longitude,
-        })
-
-    return views
+    return {
+        "id": str(object_id),
+        "name": name,
+        "url": image_url,
+        "latitude": latitude,
+        "longitude": longitude,
+    }
 
 
 def build_candidates(features):
     candidates = []
+    seen_urls = set()
+    non_url_values = 0
 
     for feature in features:
-
         try:
-            candidates.extend(
-                parse_feature(feature)
+            attributes = (
+                feature.get("attributes") or {}
+                if isinstance(feature, dict)
+                else {}
             )
+
+            raw_image = attributes.get("IMAGE")
+
+            camera = parse_feature(feature)
+
+            if not camera:
+                if raw_image and not normalize_image_url(raw_image):
+                    non_url_values += 1
+                continue
+
+            if camera["url"] in seen_urls:
+                continue
+
+            seen_urls.add(camera["url"])
+            candidates.append(camera)
 
         except Exception as exc:
             log.warning(
@@ -264,22 +300,23 @@ def build_candidates(features):
                 str(exc)[:150],
             )
 
-    # Avoid duplicate image URLs.
-    unique = {}
-    for item in candidates:
-        unique[item["url"]] = item
-
-    candidates = list(unique.values())
-
     log.info(
-        "Valid camera image candidates: %d",
+        "SITG direct HTTPS image candidates: %d",
         len(candidates),
     )
+
+    if non_url_values:
+        log.warning(
+            "%d IMAGE values were not absolute HTTPS URLs "
+            "and were skipped",
+            non_url_values,
+        )
 
     return candidates
 
 
 def validate_camera(item):
+    # Let camera_common detect the actual response type.
     return make_camera(
         source=SOURCE,
         camera_id=item["id"],
@@ -291,7 +328,7 @@ def validate_camera(item):
         lat=item["latitude"],
         lon=item["longitude"],
         source_url=SOURCE_URL,
-        declared="IMAGE",
+        declared="",
         interval=IMAGE_INTERVAL,
     )
 
@@ -299,11 +336,8 @@ def validate_camera(item):
 def validate_all(candidates):
     verified = []
 
-    # Keep concurrency moderate for the image host.
-    import concurrent.futures
-
     with concurrent.futures.ThreadPoolExecutor(
-        max_workers=8
+        max_workers=MAX_WORKERS
     ) as executor:
 
         futures = [
@@ -312,7 +346,6 @@ def validate_all(candidates):
         ]
 
         for future in concurrent.futures.as_completed(futures):
-
             try:
                 camera = future.result()
 
@@ -330,22 +363,22 @@ def validate_all(candidates):
 
 def main():
     log.info(
-        "Starting Switzerland / Geneva SITG collection"
+        "Starting Switzerland / Geneva SITG real-time collection"
     )
 
     features = fetch_catalog()
-
     candidates = build_candidates(features)
 
     if not candidates:
         raise RuntimeError(
-            "SITG returned no usable direct image URLs"
+            "SITG returned no absolute HTTPS image URLs; "
+            "check the IMAGE field format"
         )
 
     verified = validate_all(candidates)
 
     log.info(
-        "Verified camera images: %d / %d",
+        "Verified camera streams: %d / %d",
         len(verified),
         len(candidates),
     )
@@ -353,10 +386,10 @@ def main():
     if not verified:
         raise RuntimeError(
             "No Geneva camera image passed validation; "
-            "existing records should be preserved"
+            "previous records preserved"
         )
 
-    publish_sources(
+    result = publish_sources(
         {SOURCE: verified},
         replacement_ratios={
             SOURCE: MIN_REPLACEMENT_RATIO,
@@ -364,21 +397,21 @@ def main():
     )
 
     log.info(
-        "Switzerland collection completed: %d cameras",
+        "Switzerland collection completed: %d cameras; "
+        "database contains %d cameras",
         len(verified),
+        result["cameraCount"],
     )
 
 
 if __name__ == "__main__":
-
     try:
         main()
 
     except Exception:
-
         log.exception(
             "Switzerland collection failed; "
-            "existing records should be preserved"
+            "previous records preserved"
         )
 
         raise
