@@ -1,11 +1,11 @@
 
 #!/usr/bin/env python3
 """
-Collect verified Croatian traffic cameras from the official HAK GeoRSS feed.
+Collect verified Croatian traffic cameras from the official
+Croatian National Access Point GeoRSS feed.
 
 Source:
-Croatian National Access Point / HAK
-https://hc-nap-b2b.realis.si/dc/b2b.hak.cameras.georss.en_US
+Croatian National Access Point / Hrvatske ceste / HAK
 
 Only cameras whose image URLs return valid JPEG data are added.
 Existing Croatian records are preserved if collection fails.
@@ -29,15 +29,15 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[1]
 DATABASE_FILE = ROOT / "data" / "cameras.json"
 
+# Alternative official National Access Point endpoint.
+# The previous hc-nap-b2b.realis.si endpoint repeatedly timed out.
 FEED_URL = (
-    "https://hc-nap-b2b.realis.si/"
-    "dc/b2b.hak.cameras.georss.en_US"
+    "https://b2b.promet-info.hr/"
+    "dc/b2b.cameras.georss.en_US"
 )
 
 SOURCE_URL = (
-    "https://www.promet-info.hr/en/"
-    "dataset_code?data=codesample"
-    "&id=c741ee79-1363-478d-9deb-d3f6c7b7ac80"
+    "https://www.promet-info.hr/en/datasets"
 )
 
 COUNTRY = "Croatia"
@@ -82,7 +82,7 @@ def child_text(element, wanted_name):
 
 
 def download_url(url, timeout=REQUEST_TIMEOUT):
-    """Download a URL with extended timeout and retries."""
+    """Download a URL with retries and extended timeout."""
     last_error = None
 
     for attempt in range(1, MAX_RETRIES + 1):
@@ -111,7 +111,7 @@ def download_url(url, timeout=REQUEST_TIMEOUT):
 
                 if not data:
                     raise RuntimeError(
-                        "HAK feed returned an empty response."
+                        "Croatian camera feed returned an empty response."
                     )
 
                 return data
@@ -123,7 +123,7 @@ def download_url(url, timeout=REQUEST_TIMEOUT):
                 delay = min(3 * (2 ** (attempt - 1)), 30)
 
                 log.warning(
-                    "HAK request attempt %s/%s failed: %s. "
+                    "Croatian feed request attempt %s/%s failed: %s. "
                     "Retrying in %s seconds.",
                     attempt,
                     MAX_RETRIES,
@@ -134,8 +134,8 @@ def download_url(url, timeout=REQUEST_TIMEOUT):
                 time.sleep(delay)
 
     raise RuntimeError(
-        f"HAK feed download failed after {MAX_RETRIES} attempts: "
-        f"{last_error}"
+        f"Croatian camera feed download failed after "
+        f"{MAX_RETRIES} attempts: {last_error}"
     )
 
 
@@ -195,13 +195,13 @@ def parse_coordinates(item):
 
 
 def parse_feed(xml_data):
-    """Parse HAK GeoRSS and return camera candidates."""
+    """Parse the official GeoRSS feed and return camera candidates."""
     try:
         root = ET.fromstring(xml_data)
 
     except ET.ParseError as exc:
         raise RuntimeError(
-            f"Invalid HAK GeoRSS XML: {exc}"
+            f"Invalid Croatian GeoRSS XML: {exc}"
         ) from exc
 
     candidates = []
@@ -575,13 +575,14 @@ def update_database(new_cameras):
 
 def main():
     log.info("Starting Croatia camera collection...")
-    log.info("Downloading official HAK GeoRSS feed...")
+    log.info("Using alternative official Croatian NAP GeoRSS endpoint:")
+    log.info("%s", FEED_URL)
 
     try:
         xml_data = download_url(FEED_URL)
 
         log.info(
-            "HAK feed downloaded: %s bytes",
+            "Croatian GeoRSS feed downloaded: %s bytes",
             len(xml_data)
         )
 
@@ -594,7 +595,7 @@ def main():
 
         if not candidates:
             raise RuntimeError(
-                "No valid camera candidates found in HAK feed."
+                "No valid camera candidates found in the Croatian feed."
             )
 
         verified = verify_cameras(candidates)
