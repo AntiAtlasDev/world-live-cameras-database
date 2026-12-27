@@ -43,6 +43,7 @@ PREFIX = {
     "iceland": "iceland_",
     "estonia": "estonia_",
     "poland": "poland_",
+    "france": "france_",
 }
 
 ATTRIBUTION = {
@@ -55,6 +56,7 @@ ATTRIBUTION = {
     "iceland": "Vegagerðin",
     "estonia": "Transpordiamet – Tark Tee",
     "poland": "Zarząd Dróg Wojewódzkich w Krakowie",
+    "france": "Métropole de Lyon – CRITER",
 }
 
 _dns_cache = {}
