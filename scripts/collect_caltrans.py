@@ -1,284 +1,234 @@
 
 #!/usr/bin/env python3
-"""Collect verified Caltrans road cameras from all 12 California districts."""
-
-import concurrent.futures
-import logging
-import sys
+"""Collect and validate official Caltrans traffic cameras."""
 
 from camera_common import (
+    as_float,
     fetch_json,
+    log,
     make_camera,
     publish_sources,
+    run_parallel,
+    text,
+    valid_point,
 )
 
 SOURCE_URL = (
     "https://cwwp2.dot.ca.gov/documentation/cctv/cctv.htm"
 )
 
-API_URL = (
-    "https://cwwp2.dot.ca.gov/data/d{district}/cctv/"
-    "cctvStatusD{district:02d}.json"
-)
-
 DISTRICTS = range(1, 13)
-WORKERS = 24
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s",
-)
-
-log = logging.getLogger("collect_caltrans")
+IMAGE_WORKERS = 24
+MIN_REPLACEMENT_RATIO = 0.50
 
 
-def get_camera_image_url(camera):
-    """Return the best available Caltrans camera image or stream URL."""
-
-    image_data = camera.get("imageData") or {}
-    static_data = camera.get("static") or {}
-
-    if not isinstance(image_data, dict):
-        image_data = {}
-
-    if not isinstance(static_data, dict):
-        static_data = {}
-
-    nested_static = image_data.get("static") or {}
-
-    if not isinstance(nested_static, dict):
-        nested_static = {}
-
-    candidates = [
-        static_data.get("currentImageURL"),
-        nested_static.get("currentImageURL"),
-        image_data.get("streamingVideoURL"),
-        camera.get("streamingVideoURL"),
-    ]
-
-    for url in candidates:
-        if isinstance(url, str) and url.strip():
-            return url.strip()
-
-    return None
-
-
-def parse_district(district, response):
-    """Extract camera candidates from one district response."""
-
-    if not isinstance(response, dict):
-        raise ValueError(
-            f"District {district}: invalid JSON response"
-        )
-
-    rows = response.get("data")
-
-    if not isinstance(rows, list):
-        raise ValueError(
-            f"District {district}: missing data list"
-        )
+def collect_caltrans():
+    """Collect all district metadata, then validate images concurrently."""
 
     candidates = []
+    failed_districts = []
 
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-
-        camera = row.get("cctv")
-
-        if not isinstance(camera, dict):
-            continue
-
-        location = camera.get("location") or {}
-
-        if not isinstance(location, dict):
-            continue
+    # Metadata requests must remain sequential.
+    for district in DISTRICTS:
+        url = (
+            "https://cwwp2.dot.ca.gov/data/"
+            f"d{district}/cctv/"
+            f"cctvStatusD{district:02d}.json"
+        )
 
         try:
-            latitude = float(location.get("latitude"))
-            longitude = float(location.get("longitude"))
-        except (TypeError, ValueError):
-            continue
+            payload = fetch_json(url)
 
-        if not (-90 <= latitude <= 90):
-            continue
+            if not isinstance(payload, dict):
+                raise ValueError("Invalid district metadata response")
 
-        if not (-180 <= longitude <= 180):
-            continue
+            rows = payload.get("data")
 
-        camera_id = (
-            camera.get("index")
-            or camera.get("cctvId")
-            or camera.get("id")
-        )
-
-        if camera_id is None:
-            continue
-
-        image_url = get_camera_image_url(camera)
-
-        if not image_url:
-            continue
-
-        name = (
-            camera.get("locationName")
-            or camera.get("nearbyPlace")
-            or f"Caltrans Camera {camera_id}"
-        )
-
-        candidates.append({
-            "camera_id": f"d{district}_{camera_id}",
-            "name": str(name),
-            "latitude": latitude,
-            "longitude": longitude,
-            "image_url": image_url,
-            "district": district,
-        })
-
-    return candidates
-
-
-def collect_district_metadata():
-    """
-    Fetch metadata for all districts.
-
-    Any district request failure aborts the collection to protect
-    the existing complete Caltrans catalog.
-    """
-
-    all_candidates = []
-
-    for district in DISTRICTS:
-        url = API_URL.format(
-            district=district,
-        )
-
-        log.info(
-            "Fetching Caltrans district %02d metadata",
-            district,
-        )
-
-        response = fetch_json(url)
-
-        candidates = parse_district(
-            district,
-            response,
-        )
-
-        log.info(
-            "District %02d: found %d camera candidates",
-            district,
-            len(candidates),
-        )
-
-        all_candidates.extend(candidates)
-
-    if not all_candidates:
-        raise ValueError(
-            "No Caltrans camera candidates found; "
-            "existing records will be preserved"
-        )
-
-    return all_candidates
-
-
-def validate_candidate(candidate):
-    """Build and validate one Caltrans camera record."""
-
-    return make_camera(
-        source="caltrans",
-        camera_id=candidate["camera_id"],
-        name=candidate["name"],
-        country="United States",
-        city=f"California District {candidate['district']}",
-        latitude=candidate["latitude"],
-        longitude=candidate["longitude"],
-        category="Traffic",
-        stream_url=candidate["image_url"],
-        source_url=SOURCE_URL,
-        interval=5,
-    )
-
-
-def validate_cameras(candidates):
-    """Validate camera images concurrently."""
-
-    verified = []
-
-    log.info(
-        "Validating %d Caltrans cameras with %d workers",
-        len(candidates),
-        WORKERS,
-    )
-
-    with concurrent.futures.ThreadPoolExecutor(
-        max_workers=WORKERS
-    ) as executor:
-
-        futures = [
-            executor.submit(
-                validate_candidate,
-                candidate,
-            )
-            for candidate in candidates
-        ]
-
-        for future in concurrent.futures.as_completed(futures):
-            try:
-                camera = future.result()
-
-                if camera:
-                    verified.append(camera)
-
-            except Exception as exc:
-                log.warning(
-                    "Caltrans camera validation error: %s",
-                    exc,
+            if not isinstance(rows, list):
+                raise ValueError(
+                    "District response has no valid data array"
                 )
 
-    log.info(
-        "Caltrans validation completed: %d/%d cameras accepted",
-        len(verified),
-        len(candidates),
-    )
+        except Exception as exc:
+            failed_districts.append(district)
+            log(
+                f"Caltrans district {district}: "
+                f"metadata request failed: {str(exc)[:160]}"
+            )
+            continue
 
-    if not verified:
-        raise ValueError(
-            "No Caltrans cameras passed validation; "
-            "existing records will be preserved"
+        district_candidates = 0
+
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+
+            camera = row.get("cctv")
+
+            if not isinstance(camera, dict):
+                continue
+
+            location = camera.get("location") or {}
+            image_data = camera.get("imageData") or {}
+
+            if not isinstance(location, dict):
+                location = {}
+
+            if not isinstance(image_data, dict):
+                image_data = {}
+
+            static_data = camera.get("static") or {}
+
+            if not isinstance(static_data, dict):
+                static_data = {}
+
+            nested_static = image_data.get("static") or {}
+
+            if not isinstance(nested_static, dict):
+                nested_static = {}
+
+            image_url = (
+                static_data.get("currentImageURL")
+                or nested_static.get("currentImageURL")
+                or image_data.get("streamingVideoURL")
+                or camera.get("streamingVideoURL")
+            )
+
+            camera_id = text(
+                camera.get("index")
+                or camera.get("cctvId")
+                or camera.get("id")
+            )
+
+            image_url = text(image_url)
+
+            if not camera_id or not image_url:
+                continue
+
+            lat = as_float(location.get("latitude"))
+            lon = as_float(location.get("longitude"))
+
+            if not valid_point(lat, lon):
+                continue
+
+            name = text(
+                camera.get("locationName")
+                or location.get("nearbyPlace"),
+                f"Caltrans District {district} Camera {camera_id}"
+            )
+
+            city = text(
+                location.get("nearbyPlace")
+                or location.get("city")
+                or location.get("county"),
+                f"California District {district}"
+            )
+
+            candidates.append({
+                "district": district,
+                "camera_id": f"d{district}_{camera_id}",
+                "name": name,
+                "city": city,
+                "url": image_url,
+                "lat": lat,
+                "lon": lon,
+            })
+
+            district_candidates += 1
+
+        log(
+            f"Caltrans district {district}: "
+            f"{district_candidates} candidates queued"
         )
 
-    return verified
+    # Never partially replace the Caltrans catalog.
+    if failed_districts:
+        failed_text = ", ".join(
+            str(value) for value in failed_districts
+        )
+
+        raise RuntimeError(
+            "Caltrans metadata failed for district(s) "
+            + failed_text
+            + "; preserving the previous complete Caltrans catalog"
+        )
+
+    if not candidates:
+        log("Caltrans: no valid camera candidates received")
+        return []
+
+    def validate_candidate(candidate):
+        camera = make_camera(
+            source="caltrans",
+            camera_id=candidate["camera_id"],
+            name=candidate["name"],
+            country="United States",
+            city=candidate["city"],
+            category="Traffic",
+            url=candidate["url"],
+            lat=candidate["lat"],
+            lon=candidate["lon"],
+            source_url=SOURCE_URL,
+            declared="IMAGE",
+            interval=5,
+        )
+
+        return candidate["district"], camera
+
+    validated = run_parallel(
+        candidates,
+        validate_candidate,
+        max_workers=IMAGE_WORKERS,
+    )
+
+    result = []
+    validated_by_district = {}
+
+    for district, camera in validated:
+        if camera is None:
+            continue
+
+        result.append(camera)
+
+        validated_by_district[district] = (
+            validated_by_district.get(district, 0) + 1
+        )
+
+    for district in DISTRICTS:
+        log(
+            f"Caltrans district {district}: "
+            f"{validated_by_district.get(district, 0)} validated"
+        )
+
+    log(
+        f"Caltrans: {len(result)} images validated from "
+        f"{len(candidates)} candidates using "
+        f"{IMAGE_WORKERS} workers"
+    )
+
+    return result
 
 
 def main():
     try:
-        candidates = collect_district_metadata()
-
-        cameras = validate_cameras(candidates)
+        cameras = collect_caltrans()
 
         publish_sources(
             {"caltrans": cameras},
             replacement_ratios={
-                "caltrans": 0.50,
+                "caltrans": MIN_REPLACEMENT_RATIO
             },
-        )
-
-        log.info(
-            "Successfully published %d Caltrans cameras",
-            len(cameras),
         )
 
         return 0
 
-    except Exception:
-        log.exception(
+    except Exception as exc:
+        log(
             "Caltrans collection failed; "
-            "existing Caltrans records were preserved"
+            f"previous records preserved: {exc}"
         )
-
         return 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())
