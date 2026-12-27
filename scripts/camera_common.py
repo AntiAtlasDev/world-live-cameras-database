@@ -41,6 +41,7 @@ PREFIX = {
     "japan_roads": "japan_roads_",
     "japan_rivers": "japan_rivers_",
     "iceland": "iceland_"
+    "estonia": "estonia_",
 }
 
 ATTRIBUTION = {
@@ -51,6 +52,7 @@ ATTRIBUTION = {
     "japan_roads": "Japan CCD Camera ViewMap",
     "japan_rivers": "Japan CCD Camera ViewMap",
     "iceland": "Vegagerðin"
+    "estonia": "Transpordiamet – Tark Tee",
 }
 
 _dns_cache = {}
