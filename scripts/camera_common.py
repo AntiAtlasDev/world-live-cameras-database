@@ -46,6 +46,7 @@ PREFIX = {
     "france": "france_",
     "singapore": "singapore_",
     "switzerland": "switzerland_",
+    "quebec": "quebec_",
 }
 
 ATTRIBUTION = {
@@ -61,6 +62,7 @@ ATTRIBUTION = {
     "france": "Métropole de Lyon – CRITER",
     "singapore": "Land Transport Authority (LTA), data.gov.sg",
     "switzerland": "Canton de Genève – SITG",
+    "quebec": "Ministère des Transports et de la Mobilité durable – Québec 511",
 }
 
 _dns_cache = {}
