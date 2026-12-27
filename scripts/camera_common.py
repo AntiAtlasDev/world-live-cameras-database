@@ -40,8 +40,9 @@ PREFIX = {
     "nsw": "nsw_",
     "japan_roads": "japan_roads_",
     "japan_rivers": "japan_rivers_",
-    "iceland": "iceland_"
+    "iceland": "iceland_",
     "estonia": "estonia_",
+    "poland": "poland_",
 }
 
 ATTRIBUTION = {
@@ -51,8 +52,9 @@ ATTRIBUTION = {
     "nsw": "Transport for NSW",
     "japan_roads": "Japan CCD Camera ViewMap",
     "japan_rivers": "Japan CCD Camera ViewMap",
-    "iceland": "Vegagerðin"
+    "iceland": "Vegagerðin",
     "estonia": "Transpordiamet – Tark Tee",
+    "poland": "Zarząd Dróg Wojewódzkich w Krakowie",
 }
 
 _dns_cache = {}
