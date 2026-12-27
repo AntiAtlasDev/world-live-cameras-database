@@ -1,45 +1,33 @@
 
 #!/usr/bin/env python3
-"""Collect official Madrid Calle 30 (M-30) traffic camera images."""
+"""Collect verified Madrid Calle 30 traffic cameras."""
 
-import hashlib
-import json
 import logging
-import os
 import re
-import tempfile
 import xml.etree.ElementTree as ET
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
-from pathlib import Path
 from urllib.parse import urlparse
 
-from camera_common import fetch, image_magic, is_public_https
-
-
-ROOT = Path(__file__).resolve().parents[1]
-DB_PATH = ROOT / "data" / "cameras.json"
-
-CATALOG_URL = (
-    "https://datos.madrid.es/en/en/dataset/"
-    "212166-0-trafico-calle30-camaras/resource/"
-    "212166-0-trafico-calle30-camaras/download/"
-    "212166-0-trafico-calle30-camaras.xml"
+from camera_common import (
+    fetch,
+    image_magic,
+    is_public_https,
+    publish_sources,
 )
 
+CATALOG_URL = "https://mc30.es/xml-data/camaras.xml"
+
+SOURCE = "madrid_m30"
 PREFIX = "es_madrid_m30_"
 ATTRIBUTION = "Madrid Calle 30, S.A. / Ayuntamiento de Madrid"
 
-TIMEOUT = 15
+TIMEOUT = 20
 IMAGE_WORKERS = 12
 IMAGE_READ_SIZE = 65536
 MIN_REPLACEMENT_RATIO = 0.50
 
-USER_AGENT = (
-    "WorldLiveCamerasDatabase/1.3 "
-    "(+https://github.com/AntiAtlasDev/world-live-cameras-database)"
-)
+USER_AGENT = "WorldLiveCamerasDatabase/1.3"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -52,59 +40,16 @@ def local_name(tag):
     return tag.rsplit("}", 1)[-1].split(":")[-1].lower()
 
 
-def child_text(element, wanted):
-    wanted = wanted.lower()
+def get_text(element, tag):
+    wanted = tag.lower()
 
     for node in element.iter():
         if local_name(node.tag) == wanted and node.text:
             value = re.sub(r"\s+", " ", node.text).strip()
-
             if value:
                 return value
 
     return ""
-
-
-def safe_id(value):
-    value = re.sub(
-        r"[^A-Za-z0-9_-]+",
-        "_",
-        str(value).strip()
-    )
-
-    return value.strip("_")[:100]
-
-
-def fetch_catalog():
-    log.info("Downloading Madrid Calle 30 XML catalog")
-
-    body, headers, final_url = fetch(
-        CATALOG_URL,
-        headers={
-            "User-Agent": USER_AGENT,
-            "Accept": "application/xml,text/xml,*/*",
-            "Cache-Control": "no-cache",
-        },
-        timeout=TIMEOUT,
-    )
-
-    content_type = str(
-        headers.get("Content-Type", "")
-    ).lower()
-
-    if "html" in content_type:
-        raise RuntimeError(
-            "Catalog returned HTML instead of XML"
-        )
-
-    if not body.lstrip().startswith(b"<"):
-        raise RuntimeError(
-            "Madrid catalog is not valid XML"
-        )
-
-    log.info("Catalog downloaded from %s", final_url)
-
-    return ET.fromstring(body)
 
 
 def valid_image_url(url):
@@ -118,56 +63,37 @@ def valid_image_url(url):
             and not parsed.password
             and is_public_https(url)
         )
-
     except Exception:
         return False
 
 
-def verify_image(url):
-    if not valid_image_url(url):
-        return False
+def fetch_catalog():
+    log.info("Downloading official Madrid XML catalog")
 
-    try:
-        body, headers, final_url = fetch(
-            url,
-            headers={
-                "User-Agent": USER_AGENT,
-                "Accept": "image/jpeg,image/*,*/*;q=0.5",
-                "Range": "bytes=0-65535",
-                "Cache-Control": "no-cache",
-            },
-            limit=IMAGE_READ_SIZE,
-            timeout=TIMEOUT,
-        )
+    body, headers, final_url = fetch(
+        CATALOG_URL,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "application/xml,text/xml,*/*",
+            "Cache-Control": "no-cache",
+        },
+        timeout=TIMEOUT,
+    )
 
-        if not valid_image_url(final_url):
-            return False
+    if not final_url.startswith("https://mc30.es/"):
+        raise RuntimeError("Unexpected catalog redirect")
 
-        content_type = str(
-            headers.get("Content-Type", "")
-        ).lower()
+    content_type = str(
+        headers.get("Content-Type", "")
+    ).lower()
 
-        if "text/html" in content_type:
-            return False
+    if "html" in content_type:
+        raise RuntimeError("Catalog returned HTML instead of XML")
 
-        if "application/json" in content_type:
-            return False
+    if not body.lstrip().startswith(b"<"):
+        raise RuntimeError("Catalog response is not XML")
 
-        # Accept only real JPEG, PNG, GIF or WebP image data.
-        if not image_magic(body):
-            return False
-
-        if content_type and not content_type.startswith("image/"):
-            return False
-
-        return True
-
-    except Exception as exc:
-        log.debug(
-            "Image validation failed: %s",
-            str(exc)[:160]
-        )
-        return False
+    return ET.fromstring(body)
 
 
 def parse_catalog(root):
@@ -178,13 +104,21 @@ def parse_catalog(root):
         if local_name(element.tag) != "camara":
             continue
 
-        name = child_text(element, "Nombre")
-        latitude_text = child_text(element, "Latitud")
-        longitude_text = child_text(element, "Longitud")
-        image_url = child_text(element, "URL")
+        position = None
 
-        if not name or not image_url:
+        for child in element:
+            if local_name(child.tag) == "posicion":
+                position = child
+                break
+
+        if position is None:
             continue
+
+        latitude_text = get_text(position, "Latitud")
+        longitude_text = get_text(position, "Longitud")
+
+        name = get_text(element, "Nombre")
+        image_url = get_text(element, "URL")
 
         try:
             latitude = float(latitude_text)
@@ -198,26 +132,26 @@ def parse_catalog(root):
         ):
             continue
 
-        if not valid_image_url(image_url):
+        if not name or not valid_image_url(image_url):
             continue
 
-        identity = (
-            name.lower()
-            + "|"
-            + image_url.lower()
-        )
+        identity = (name.lower(), image_url.lower())
 
         if identity in seen:
             continue
 
         seen.add(identity)
 
-        camera_hash = hashlib.sha1(
-            identity.encode("utf-8")
-        ).hexdigest()[:16]
+        safe_name = re.sub(
+            r"[^A-Za-z0-9_-]+",
+            "_",
+            name.strip()
+        ).strip("_")[:65]
 
-        camera_id = PREFIX + safe_id(name)[:65]
-        camera_id += "_" + camera_hash
+        if not safe_name:
+            continue
+
+        camera_id = PREFIX + safe_name
 
         cameras.append({
             "id": camera_id,
@@ -237,210 +171,98 @@ def parse_catalog(root):
     return cameras
 
 
-def validate_cameras(candidates):
-    log.info(
-        "Madrid M-30 camera candidates: %d",
-        len(candidates)
-    )
-
-    def check(camera):
-        if verify_image(camera["streamUrl"]):
-            return camera
-
-        return None
-
-    with ThreadPoolExecutor(
-        max_workers=IMAGE_WORKERS
-    ) as executor:
-
-        results = list(
-            executor.map(check, candidates)
-        )
-
-    valid = [
-        camera
-        for camera in results
-        if camera is not None
-    ]
-
-    log.info(
-        "Verified images: %d / %d",
-        len(valid),
-        len(candidates)
-    )
-
-    return valid
-
-
-def load_database():
-    if not DB_PATH.exists():
-        raise FileNotFoundError(
-            "Camera database not found: {}".format(DB_PATH)
-        )
-
-    with DB_PATH.open(
-        "r",
-        encoding="utf-8"
-    ) as handle:
-        database = json.load(handle)
-
-    if (
-        not isinstance(database, dict)
-        or not isinstance(database.get("cameras"), list)
-    ):
-        raise ValueError(
-            "Invalid cameras.json; refusing to overwrite"
-        )
-
-    return database
-
-
-def save_database(database):
-    DB_PATH.parent.mkdir(
-        parents=True,
-        exist_ok=True
-    )
-
-    fd, temp_path = tempfile.mkstemp(
-        prefix="cameras_madrid_",
-        suffix=".json",
-        dir=str(DB_PATH.parent),
-    )
+def verify_image(camera):
+    url = camera["streamUrl"]
 
     try:
-        with os.fdopen(
-            fd,
-            "w",
-            encoding="utf-8"
-        ) as handle:
-
-            json.dump(
-                database,
-                handle,
-                ensure_ascii=False,
-                indent=2
-            )
-
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-
-        os.replace(
-            temp_path,
-            DB_PATH
+        body, headers, final_url = fetch(
+            url,
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept": "image/jpeg,image/*,*/*;q=0.5",
+                "Range": "bytes=0-65535",
+                "Cache-Control": "no-cache",
+            },
+            limit=IMAGE_READ_SIZE,
+            timeout=TIMEOUT,
         )
 
-    except Exception:
-        try:
-            os.unlink(temp_path)
-        except OSError:
-            pass
+        if not valid_image_url(final_url):
+            return None
 
-        raise
+        content_type = str(
+            headers.get("Content-Type", "")
+        ).lower()
+
+        if "text/html" in content_type:
+            return None
+
+        if "application/json" in content_type:
+            return None
+
+        if content_type and not content_type.startswith("image/"):
+            return None
+
+        if not image_magic(body):
+            return None
+
+        return camera
+
+    except Exception as exc:
+        log.debug(
+            "Image probe failed: %s",
+            str(exc)[:150]
+        )
+        return None
 
 
 def main():
     log.info("Starting Madrid Calle 30 collection")
 
-    database = load_database()
+    root = fetch_catalog()
+    candidates = parse_catalog(root)
 
-    xml_root = fetch_catalog()
-    candidates = parse_catalog(xml_root)
+    log.info(
+        "Camera records with coordinates and image URLs: %d",
+        len(candidates)
+    )
 
     if not candidates:
         raise RuntimeError(
-            "No valid camera records found in Madrid XML"
+            "No valid Madrid camera candidates found"
         )
 
-    verified = validate_cameras(candidates)
+    with ThreadPoolExecutor(
+        max_workers=IMAGE_WORKERS
+    ) as executor:
+        results = list(
+            executor.map(verify_image, candidates)
+        )
+
+    verified = [
+        camera for camera in results
+        if camera is not None
+    ]
+
+    log.info(
+        "Verified camera images: %d / %d",
+        len(verified),
+        len(candidates)
+    )
 
     if not verified:
         raise RuntimeError(
-            "No image passed validation; database unchanged"
+            "No camera image passed validation; old records preserved"
         )
 
-    old_cameras = database["cameras"]
-
-    old_count = sum(
-        1
-        for camera in old_cameras
-        if (
-            isinstance(camera, dict)
-            and str(camera.get("id", "")).startswith(PREFIX)
-        )
+    result = publish_sources(
+        {SOURCE: verified},
+        replacement_ratios={
+            SOURCE: MIN_REPLACEMENT_RATIO
+        },
     )
 
-    if (
-        old_count
-        and len(verified) < old_count * MIN_REPLACEMENT_RATIO
-    ):
-        raise RuntimeError(
-            "Safety threshold failed: {} verified vs {} "
-            "existing Madrid cameras. Old records retained."
-            .format(len(verified), old_count)
-        )
-
-    retained = [
-        camera
-        for camera in old_cameras
-        if not (
-            isinstance(camera, dict)
-            and str(camera.get("id", "")).startswith(PREFIX)
-        )
-    ]
-
-    existing_ids = {
-        str(camera.get("id", ""))
-        for camera in retained
-        if isinstance(camera, dict)
-    }
-
-    additions = [
-        camera
-        for camera in verified
-        if camera["id"] not in existing_ids
-    ]
-
-    if not additions:
-        log.info(
-            "No new Madrid camera IDs; refreshing existing records"
-        )
-
-        verified_by_id = {
-            camera["id"]: camera
-            for camera in verified
-        }
-
-        merged = [
-            verified_by_id.get(
-                camera.get("id"),
-                camera
-            )
-            if isinstance(camera, dict)
-            else camera
-            for camera in old_cameras
-        ]
-
-    else:
-        merged = retained + verified
-
-    database["cameras"] = merged
-    database["cameraCount"] = len(merged)
-    database["generatedAt"] = datetime.now(
-        timezone.utc
-    ).isoformat()
-
-    save_database(database)
-
-    log.info(
-        "Madrid M-30 collection complete: %d verified cameras",
-        len(verified)
-    )
-
-    log.info(
-        "Total database cameras: %d",
-        len(merged)
-    )
+    log.info("Collection result: %s", result)
 
 
 if __name__ == "__main__":
@@ -448,7 +270,6 @@ if __name__ == "__main__":
         main()
     except Exception:
         log.exception(
-            "Madrid M-30 collection failed; "
-            "existing database records were preserved"
+            "Madrid collection failed; previous records were preserved"
         )
         raise
