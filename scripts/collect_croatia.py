@@ -1,0 +1,590 @@
+
+#!/usr/bin/env python3
+"""
+Collect verified Croatian traffic cameras from the official HAK GeoRSS feed.
+
+Source:
+Croatian National Access Point / HAK
+https://hc-nap-b2b.realis.si/dc/b2b.hak.cameras.georss.en_US
+
+Only cameras whose image URLs return valid JPEG data are added.
+Existing Croatian records are preserved if collection fails.
+"""
+
+import concurrent.futures
+import json
+import logging
+import os
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
+from urllib.request import Request, urlopen
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+DATABASE_FILE = ROOT / "data" / "cameras.json"
+
+FEED_URL = (
+    "https://hc-nap-b2b.realis.si/"
+    "dc/b2b.hak.cameras.georss.en_US"
+)
+
+SOURCE_URL = (
+    "https://www.promet-info.hr/en/"
+    "dataset_code?data=codesample"
+    "&id=c741ee79-1363-478d-9deb-d3f6c7b7ac80"
+)
+
+COUNTRY = "Croatia"
+ATTRIBUTION = "HAK / Croatian National Access Point"
+
+REQUEST_TIMEOUT = 25
+MAX_RETRIES = 4
+MAX_WORKERS = 24
+
+MIN_VERIFIED_CAMERAS = 5
+MIN_REPLACEMENT_RATIO = 0.50
+
+USER_AGENT = (
+    "Mozilla/5.0 (compatible; "
+    "WorldLiveCamerasDatabase/1.0)"
+)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s"
+)
+
+log = logging.getLogger("croatia_collector")
+
+
+def local_name(tag):
+    """Return an XML tag without its namespace."""
+    return tag.split("}", 1)[-1]
+
+
+def child_text(element, wanted_name):
+    """Find a child element by its local XML name."""
+    for child in element.iter():
+        if local_name(child.tag) == wanted_name:
+            if child.text:
+                return child.text.strip()
+
+    return ""
+
+
+def download_url(url, timeout=REQUEST_TIMEOUT):
+    """Download a URL with retries."""
+    last_error = None
+
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            request = Request(
+                url,
+                headers={
+                    "User-Agent": USER_AGENT,
+                    "Accept": "*/*",
+                },
+            )
+
+            with urlopen(request, timeout=timeout) as response:
+                status = response.getcode()
+
+                if status != 200:
+                    raise RuntimeError(
+                        f"Unexpected HTTP status: {status}"
+                    )
+
+                return response.read()
+
+        except Exception as exc:
+            last_error = exc
+
+            if attempt < MAX_RETRIES:
+                delay = 2 ** attempt
+                log.warning(
+                    "Request attempt %s/%s failed: %s. "
+                    "Retrying in %s seconds.",
+                    attempt,
+                    MAX_RETRIES,
+                    exc,
+                    delay,
+                )
+                time.sleep(delay)
+
+    raise RuntimeError(
+        f"Download failed after {MAX_RETRIES} attempts: "
+        f"{last_error}"
+    )
+
+
+def valid_image_url(url):
+    """Accept only HAK webcam image endpoints."""
+    try:
+        parsed = urlparse(url)
+
+        if parsed.scheme != "https":
+            return False
+
+        if parsed.hostname != "api.hak.hr":
+            return False
+
+        if not parsed.path.startswith("/rest/2.8/webcams/"):
+            return False
+
+        return True
+
+    except Exception:
+        return False
+
+
+def parse_coordinates(item):
+    """
+    GeoRSS point format:
+    latitude longitude
+    """
+    for element in item.iter():
+        if local_name(element.tag) != "point":
+            continue
+
+        if not element.text:
+            continue
+
+        parts = element.text.strip().split()
+
+        if len(parts) != 2:
+            continue
+
+        try:
+            latitude = float(parts[0])
+            longitude = float(parts[1])
+
+            if not (-90 <= latitude <= 90):
+                continue
+
+            if not (-180 <= longitude <= 180):
+                continue
+
+            return latitude, longitude
+
+        except ValueError:
+            continue
+
+    return None, None
+
+
+def parse_feed(xml_data):
+    """Parse HAK GeoRSS and return camera candidates."""
+    try:
+        root = ET.fromstring(xml_data)
+    except ET.ParseError as exc:
+        raise RuntimeError(
+            f"Invalid HAK GeoRSS XML: {exc}"
+        )
+
+    candidates = []
+    seen_ids = set()
+    seen_urls = set()
+
+    for item in root.iter():
+        if local_name(item.tag) != "item":
+            continue
+
+        camera_id = child_text(item, "ID")
+
+        if not camera_id:
+            guid = child_text(item, "guid")
+            camera_id = guid
+
+        if not camera_id:
+            continue
+
+        camera_id = camera_id.strip()
+
+        image_url = child_text(item, "StillImageUrl")
+
+        if not image_url:
+            continue
+
+        image_url = image_url.strip()
+
+        if not valid_image_url(image_url):
+            log.debug(
+                "Skipping unsupported image URL: %s",
+                image_url
+            )
+            continue
+
+        latitude, longitude = parse_coordinates(item)
+
+        if latitude is None or longitude is None:
+            continue
+
+        title = (
+            child_text(item, "CameraTitle")
+            or child_text(item, "title")
+            or camera_id
+        )
+
+        title = title.strip()
+
+        unique_id = f"hr_hak_{camera_id}"
+
+        if unique_id in seen_ids:
+            continue
+
+        if image_url in seen_urls:
+            continue
+
+        seen_ids.add(unique_id)
+        seen_urls.add(image_url)
+
+        candidates.append({
+            "id": unique_id,
+            "name": title,
+            "country": COUNTRY,
+            "city": COUNTRY,
+            "category": "Traffic",
+            "streamUrl": image_url,
+            "latitude": latitude,
+            "longitude": longitude,
+            "streamType": "IMAGE",
+            "attribution": ATTRIBUTION,
+            "sourceUrl": SOURCE_URL,
+            "imageUpdateIntervalMinutes": 1,
+        })
+
+    return candidates
+
+
+def verify_camera(camera):
+    """
+    Verify that the image endpoint returns JPEG data.
+    JPEG magic bytes: FF D8 FF
+    """
+    url = camera["streamUrl"]
+
+    try:
+        request = Request(
+            url,
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept": "image/jpeg,image/*,*/*",
+            },
+        )
+
+        with urlopen(
+            request,
+            timeout=REQUEST_TIMEOUT
+        ) as response:
+
+            if response.getcode() != 200:
+                return None
+
+            content_type = (
+                response.headers.get("Content-Type", "")
+                .lower()
+            )
+
+            image_data = response.read(16)
+
+            if len(image_data) < 3:
+                return None
+
+            if not image_data.startswith(b"\xff\xd8\xff"):
+                return None
+
+            if (
+                content_type
+                and "image" not in content_type
+                and "octet-stream" not in content_type
+            ):
+                return None
+
+            return camera
+
+    except (
+        HTTPError,
+        URLError,
+        TimeoutError,
+        OSError,
+        Exception,
+    ) as exc:
+        log.debug(
+            "Camera verification failed (%s): %s",
+            camera["id"],
+            exc,
+        )
+        return None
+
+
+def verify_cameras(candidates):
+    """Verify candidate images concurrently."""
+    verified = []
+
+    log.info(
+        "Verifying %s Croatian camera image URLs...",
+        len(candidates)
+    )
+
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=MAX_WORKERS
+    ) as executor:
+
+        futures = {
+            executor.submit(verify_camera, camera): camera
+            for camera in candidates
+        }
+
+        for future in concurrent.futures.as_completed(futures):
+            try:
+                result = future.result()
+
+                if result:
+                    verified.append(result)
+
+            except Exception as exc:
+                log.debug(
+                    "Verification worker error: %s",
+                    exc
+                )
+
+    verified.sort(key=lambda camera: camera["id"])
+
+    return verified
+
+
+def load_database():
+    """Load and validate the existing camera database."""
+    if not DATABASE_FILE.exists():
+        raise RuntimeError(
+            f"Database file not found: {DATABASE_FILE}"
+        )
+
+    try:
+        with DATABASE_FILE.open(
+            "r",
+            encoding="utf-8"
+        ) as file:
+            data = json.load(file)
+
+    except Exception as exc:
+        raise RuntimeError(
+            f"Could not read camera database: {exc}"
+        )
+
+    if not isinstance(data, dict):
+        raise RuntimeError(
+            "Invalid database format: expected JSON object."
+        )
+
+    if not isinstance(data.get("cameras"), list):
+        raise RuntimeError(
+            "Invalid database: cameras must be a list."
+        )
+
+    return data
+
+
+def save_database(data):
+    """Atomically replace the database JSON file."""
+    DATABASE_FILE.parent.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    file_descriptor, temporary_path = tempfile.mkstemp(
+        prefix="cameras_",
+        suffix=".json",
+        dir=str(DATABASE_FILE.parent),
+    )
+
+    try:
+        with os.fdopen(
+            file_descriptor,
+            "w",
+            encoding="utf-8"
+        ) as file:
+
+            json.dump(
+                data,
+                file,
+                ensure_ascii=False,
+                indent=2,
+            )
+
+            file.write("\n")
+            file.flush()
+            os.fsync(file.fileno())
+
+        os.replace(
+            temporary_path,
+            DATABASE_FILE
+        )
+
+    except Exception:
+        try:
+            os.unlink(temporary_path)
+        except OSError:
+            pass
+
+        raise
+
+
+def update_database(new_cameras):
+    """Replace Croatia records while preserving all other countries."""
+    data = load_database()
+
+    old_cameras = data["cameras"]
+
+    old_croatia = [
+        camera
+        for camera in old_cameras
+        if camera.get("country", "").lower() == "croatia"
+    ]
+
+    other_countries = [
+        camera
+        for camera in old_cameras
+        if camera.get("country", "").lower() != "croatia"
+    ]
+
+    log.info(
+        "Existing Croatian records: %s",
+        len(old_croatia)
+    )
+
+    log.info(
+        "New verified Croatian records: %s",
+        len(new_cameras)
+    )
+
+    if len(new_cameras) < MIN_VERIFIED_CAMERAS:
+        raise RuntimeError(
+            "Too few verified Croatian cameras. "
+            "Existing records will be preserved."
+        )
+
+    if old_croatia:
+        minimum_allowed = max(
+            MIN_VERIFIED_CAMERAS,
+            int(
+                len(old_croatia)
+                * MIN_REPLACEMENT_RATIO
+            ),
+        )
+
+        if len(new_cameras) < minimum_allowed:
+            raise RuntimeError(
+                "New collection is significantly smaller "
+                "than the existing Croatian dataset. "
+                "Existing records will be preserved."
+            )
+
+    combined = other_countries + new_cameras
+
+    seen_ids = set()
+    seen_urls = set()
+    final_cameras = []
+
+    for camera in combined:
+        camera_id = camera.get("id")
+        stream_url = camera.get("streamUrl")
+
+        if not camera_id or not stream_url:
+            continue
+
+        if camera_id in seen_ids:
+            continue
+
+        if stream_url in seen_urls:
+            continue
+
+        seen_ids.add(camera_id)
+        seen_urls.add(stream_url)
+
+        final_cameras.append(camera)
+
+    data["cameras"] = final_cameras
+    data["cameraCount"] = len(final_cameras)
+    data["generatedAt"] = (
+        datetime.now(timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+    save_database(data)
+
+    log.info(
+        "Database updated successfully. "
+        "Total cameras: %s",
+        len(final_cameras)
+    )
+
+    log.info(
+        "Croatian cameras saved: %s",
+        len(new_cameras)
+    )
+
+
+def main():
+    log.info("Starting Croatia camera collection...")
+
+    log.info("Downloading official HAK GeoRSS feed...")
+
+    try:
+        xml_data = download_url(FEED_URL)
+
+        log.info(
+            "HAK feed downloaded: %s bytes",
+            len(xml_data)
+        )
+
+        candidates = parse_feed(xml_data)
+
+        log.info(
+            "Croatian camera candidates found: %s",
+            len(candidates)
+        )
+
+        if not candidates:
+            raise RuntimeError(
+                "No valid camera candidates found in HAK feed."
+            )
+
+        verified = verify_cameras(candidates)
+
+        log.info(
+            "Verified working JPEG cameras: %s / %s",
+            len(verified),
+            len(candidates),
+        )
+
+        update_database(verified)
+
+        log.info(
+            "Croatia collection completed successfully."
+        )
+
+    except Exception as exc:
+        log.error(
+            "Croatia collection failed: %s",
+            exc
+        )
+
+        log.warning(
+            "Existing Croatian records remain unchanged."
+        )
+
+        # Collection failures are reported in the log,
+        # without terminating the entire workflow.
+
+
+if __name__ == "__main__":
+    main()
