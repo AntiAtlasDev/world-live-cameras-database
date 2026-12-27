@@ -1,6 +1,6 @@
 
 #!/usr/bin/env python3
-"""Collect Geneva traffic cameras from official SITG ArcGIS."""
+"""Collect verified Geneva traffic cameras from the official SITG FeatureServer."""
 
 import concurrent.futures
 import logging
@@ -17,25 +17,31 @@ from camera_common import (
 
 SOURCE = "switzerland"
 
+# New official SITG vector infrastructure.
 API_URL = (
-    "https://ge.ch/terags/rest/services/"
-    "SITG/INFOMOB_CAMERA_TEMPS_REEL/MapServer/0/query"
+    "https://vector.sitg.ge.ch/arcgis/rest/services/"
+    "INFOMOB_CAMERA/FeatureServer/0/query"
 )
 
 SOURCE_URL = (
-    "https://ge.ch/terags/rest/services/"
-    "SITG/INFOMOB_CAMERA_TEMPS_REEL/MapServer/0"
+    "https://sitg.ge.ch/jeudonnees/infomob-camera"
 )
 
 TIMEOUT = 60
 MAX_ATTEMPTS = 4
 RETRY_BASE_DELAY = 5
 
-PAGE_SIZE = 1000
+PAGE_SIZE = 2000
 MAX_PAGES = 5
 MAX_WORKERS = 6
 
 MIN_REPLACEMENT_RATIO = 0.50
+
+OUT_FIELDS = (
+    "OBJECTID,GLOBALID,NOM,"
+    "DIRECTION_ALLER,DIRECTION_RETOUR,"
+    "IMAGE_ALLER,IMAGE_RETOUR"
+)
 
 
 logging.basicConfig(
@@ -75,14 +81,29 @@ def get_attribute(attributes, *names):
 
 
 def fetch_json_retry(url):
+    """Fetch SITG JSON with retries."""
     last_error = None
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
-            return fetch_json(
+            result = fetch_json(
                 url,
                 timeout=TIMEOUT,
             )
+
+            if not isinstance(result, dict):
+                raise RuntimeError(
+                    "Invalid SITG JSON response"
+                )
+
+            if result.get("error"):
+                raise RuntimeError(
+                    "SITG API error: {}".format(
+                        result["error"]
+                    )
+                )
+
+            return result
 
         except Exception as exc:
             last_error = exc
@@ -116,34 +137,37 @@ def fetch_json_retry(url):
 
 
 def normalize_image_url(value):
+    """Accept valid HTTPS image URLs."""
     value = clean(value)
 
     if not value:
         return None
 
-    parsed = urlparse(value)
-
-    if (
-        parsed.scheme.lower() != "https"
-        or not parsed.hostname
-        or parsed.username
-        or parsed.password
-    ):
-        return None
-
     try:
+        parsed = urlparse(value)
+
+        if (
+            parsed.scheme.lower() != "https"
+            or not parsed.hostname
+            or parsed.username
+            or parsed.password
+        ):
+            return None
+
         if parsed.port not in (None, 443):
             return None
-    except ValueError:
-        return None
 
-    return value
+        return value
+
+    except (TypeError, ValueError):
+        return None
 
 
 def fetch_page(offset):
+    """Fetch one page from the new SITG FeatureServer."""
     params = {
         "where": "1=1",
-        "outFields": "*",
+        "outFields": OUT_FIELDS,
         "returnGeometry": "true",
         "outSR": "4326",
         "resultOffset": offset,
@@ -156,18 +180,6 @@ def fetch_page(offset):
 
     result = fetch_json_retry(url)
 
-    if not isinstance(result, dict):
-        raise RuntimeError(
-            "Invalid SITG response"
-        )
-
-    if result.get("error"):
-        raise RuntimeError(
-            "SITG API error: {}".format(
-                result["error"]
-            )
-        )
-
     features = result.get("features")
 
     if not isinstance(features, list):
@@ -175,14 +187,22 @@ def fetch_page(offset):
             "SITG features array missing"
         )
 
-    exceeded = result.get("exceededTransferLimit") is True
+    exceeded = (
+        result.get("exceededTransferLimit") is True
+    )
 
     return features, exceeded
 
 
 def fetch_catalog():
+    """Download the complete official SITG camera catalog."""
     log.info(
-        "Fetching official Geneva real-time camera catalog"
+        "Fetching official SITG INFOMOB_CAMERA catalog"
+    )
+
+    log.info(
+        "Using new FeatureServer: %s",
+        API_URL,
     )
 
     all_features = []
@@ -207,17 +227,22 @@ def fetch_catalog():
 
             attributes = feature.get("attributes") or {}
 
+            # GLOBALID is preferred because OBJECTID is not
+            # guaranteed to remain stable between publications.
             object_id = get_attribute(
                 attributes,
-                "OBJECTID",
-                "objectid",
+                "GLOBALID",
                 "globalid",
+                "OBJECTID",
             )
 
             if object_id is None:
                 continue
 
-            object_id = str(object_id)
+            object_id = str(object_id).strip().strip("{}")
+
+            if not object_id:
+                continue
 
             if object_id in seen:
                 continue
@@ -225,9 +250,10 @@ def fetch_catalog():
             seen.add(object_id)
             all_features.append(feature)
 
-        # ArcGIS may indicate that more records exist even when
-        # the returned page contains fewer than PAGE_SIZE records.
-        has_more = exceeded or len(features) == PAGE_SIZE
+        has_more = (
+            exceeded
+            or len(features) == PAGE_SIZE
+        )
 
         if not has_more:
             break
@@ -266,20 +292,34 @@ def parse_feature(feature):
 
     object_id = get_attribute(
         attributes,
-        "OBJECTID",
-        "objectid",
+        "GLOBALID",
         "globalid",
+        "OBJECTID",
     )
 
     if object_id is None:
         return []
 
+    object_id = str(object_id).strip().strip("{}")
+
+    if not object_id:
+        return []
+
+    # fetch_page requests outSR=4326, so geometry coordinates
+    # should be longitude (x), latitude (y).
     try:
         latitude = float(geometry["y"])
         longitude = float(geometry["x"])
     except (KeyError, TypeError, ValueError):
         return []
 
+    if not (
+        -90 <= latitude <= 90
+        and -180 <= longitude <= 180
+    ):
+        return []
+
+    # Geneva geographic bounds.
     if not (
         5.9 <= longitude <= 6.6
         and 46.0 <= latitude <= 46.5
@@ -296,8 +336,6 @@ def parse_feature(feature):
         "Geneva Traffic Camera",
     )
 
-    # The current legacy MapServer exposes IMAGE and DIRECTION.
-    # The alternative names also support compatible SITG schemas.
     image_fields = [
         (
             "aller",
@@ -373,6 +411,7 @@ def parse_feature(feature):
 
 
 def build_candidates(features):
+    """Build unique HTTPS image candidates."""
     candidates = []
     seen_urls = set()
     rejected_values = 0
@@ -405,10 +444,12 @@ def build_candidates(features):
             continue
 
         for camera in cameras:
-            if camera["url"] in seen_urls:
+            normalized_url = camera["url"].rstrip("/").lower()
+
+            if normalized_url in seen_urls:
                 continue
 
-            seen_urls.add(camera["url"])
+            seen_urls.add(normalized_url)
             candidates.append(camera)
 
     log.info(
@@ -427,6 +468,7 @@ def build_candidates(features):
 
 
 def validate_camera(item):
+    """Validate the image using the shared camera validator."""
     return make_camera(
         source=SOURCE,
         camera_id=item["id"],
@@ -444,6 +486,7 @@ def validate_camera(item):
 
 
 def validate_all(candidates):
+    """Validate camera images concurrently."""
     verified = []
 
     log.info(
