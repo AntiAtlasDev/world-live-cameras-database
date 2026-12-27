@@ -3,6 +3,7 @@
 """Collect official Québec 511 traffic camera streams."""
 
 import re
+from urllib.error import HTTPError
 from urllib.parse import urlparse
 
 from camera_common import (
@@ -14,6 +15,7 @@ from camera_common import (
     run_parallel,
     text,
 )
+
 
 SOURCE = "quebec"
 
@@ -43,6 +45,10 @@ MAX_WORKERS = 10
 MIN_REPLACEMENT_RATIO = 0.50
 STREAM_INTERVAL = 2
 
+CATALOG_TIMEOUT = 90
+DIAGNOSTIC_TIMEOUT = 25
+DIAGNOSTIC_SAMPLE_SIZE = 5
+
 
 def normalize_key(value):
     return re.sub(
@@ -65,6 +71,9 @@ def safe_id(value):
 
 
 def get_property(properties, *names):
+    if not isinstance(properties, dict):
+        return None
+
     normalized = {
         normalize_key(key): value
         for key, value in properties.items()
@@ -94,6 +103,12 @@ def normalize_camera_url(value):
         or parsed.password
         or parsed.hostname.lower() not in ALLOWED_HOSTS
     ):
+        return None
+
+    try:
+        if parsed.port not in (None, 443):
+            return None
+    except ValueError:
         return None
 
     return value
@@ -154,19 +169,13 @@ def parse_candidate(feature):
         "Québec Traffic Camera " + camera_id,
     )
 
-    # Exact field name confirmed by Actions #42.
     raw_url = get_property(
         properties,
         "URL_FLUX_DONNEE",
+        "url-image-en-direct",
+        "url_video",
+        "url",
     )
-
-    if not raw_url:
-        raw_url = get_property(
-            properties,
-            "url-image-en-direct",
-            "url_video",
-            "url",
-        )
 
     url = normalize_camera_url(raw_url)
 
@@ -195,9 +204,33 @@ def parse_candidate(feature):
     }
 
 
-def inspect_url(item):
-    """Inspect a few official URLs to identify their real response type."""
+def describe_http_error(exc):
+    """Extract useful HTTP diagnostic information."""
+    if isinstance(exc, HTTPError):
+        status = exc.code
+        reason = exc.reason
 
+        return "HTTP {} {}".format(
+            status,
+            reason or "",
+        ).strip()
+
+    status = getattr(exc, "code", None)
+
+    if status is not None:
+        return "HTTP {}".format(status)
+
+    return "{}: {}".format(
+        type(exc).__name__,
+        str(exc)[:180],
+    )
+
+
+def inspect_url(item):
+    """
+    Inspect an official URL without treating diagnostic success
+    as proof that the stream is valid.
+    """
     try:
         body, headers, final_url = fetch(
             item["url"],
@@ -205,15 +238,17 @@ def inspect_url(item):
                 "Range": "bytes=0-2047",
                 "Accept": (
                     "application/vnd.apple.mpegurl,"
+                    "application/x-mpegURL,"
                     "video/mp4,image/*,*/*"
                 ),
             },
             limit=4096,
-            timeout=20,
+            timeout=DIAGNOSTIC_TIMEOUT,
         )
 
         content_type = text(
             headers.get("Content-Type")
+            or headers.get("content-type")
         ).lower()
 
         signature = body[:16].hex()
@@ -232,23 +267,54 @@ def inspect_url(item):
 
         if "text/html" in content_type:
             log(
-                "Québec diagnostic: URL returns HTML, "
-                "not a direct stream"
+                "Québec diagnostic: camera {} returned HTML, "
+                "not a direct stream".format(item["id"])
             )
 
         elif "application/json" in content_type:
             log(
-                "Québec diagnostic: URL returns JSON, "
-                "not a direct stream"
+                "Québec diagnostic: camera {} returned JSON, "
+                "not a direct stream".format(item["id"])
+            )
+
+        elif not body:
+            log(
+                "Québec diagnostic: camera {} returned "
+                "an empty response".format(item["id"])
             )
 
     except Exception as exc:
+        description = describe_http_error(exc)
+
         log(
-            "Québec diagnostic failed for {}: {}".format(
+            "Québec diagnostic: camera {} request failed: {}".format(
                 item["id"],
-                str(exc)[:180],
+                description,
             )
         )
+
+        if "403" in description:
+            log(
+                "Québec diagnostic: access forbidden by the "
+                "remote server; this URL will not be accepted "
+                "unless normal stream validation succeeds"
+            )
+
+        elif "404" in description:
+            log(
+                "Québec diagnostic: camera URL not found"
+            )
+
+        elif "429" in description:
+            log(
+                "Québec diagnostic: remote server rate limited "
+                "the request"
+            )
+
+        elif "5" in description[:5]:
+            log(
+                "Québec diagnostic: remote server error"
+            )
 
 
 def collect_catalog():
@@ -256,7 +322,7 @@ def collect_catalog():
 
     payload = fetch_json(
         CATALOG_URL,
-        timeout=90,
+        timeout=CATALOG_TIMEOUT,
     )
 
     if not isinstance(payload, dict):
@@ -315,17 +381,21 @@ def collect_catalog():
             "Québec: no valid camera URLs found"
         )
 
-    # Inspect only two records to avoid excessive requests.
-    for item in candidates[:2]:
+    sample = candidates[:DIAGNOSTIC_SAMPLE_SIZE]
+
+    log(
+        "Québec: inspecting {} sample URLs".format(
+            len(sample)
+        )
+    )
+
+    for item in sample:
         inspect_url(item)
 
     return candidates
 
 
 def validate_camera(item):
-    # The diagnostic above identifies the actual response.
-    # The common validator still decides whether the URL
-    # is a supported, working stream.
     return make_camera(
         source=SOURCE,
         camera_id=item["id"],
@@ -360,8 +430,9 @@ def collect_cameras():
 
     if not cameras:
         raise RuntimeError(
-            "Québec: no URL passed stream validation; "
-            "inspect the diagnostic content-type and signature"
+            "Québec: no URL passed stream validation. "
+            "Check diagnostic HTTP statuses. "
+            "HTTP 403 means the remote server denied access."
         )
 
     return cameras
