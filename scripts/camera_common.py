@@ -45,6 +45,7 @@ PREFIX = {
     "poland": "poland_",
     "france": "france_",
     "singapore": "singapore_",
+    "switzerland": "switzerland_",
 }
 
 ATTRIBUTION = {
@@ -59,6 +60,7 @@ ATTRIBUTION = {
     "poland": "Zarząd Dróg Wojewódzkich w Krakowie",
     "france": "Métropole de Lyon – CRITER",
     "singapore": "Land Transport Authority (LTA), data.gov.sg",
+    "switzerland": "Canton de Genève – SITG",
 }
 
 _dns_cache = {}
