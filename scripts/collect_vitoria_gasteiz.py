@@ -7,6 +7,7 @@ import logging
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from urllib.error import HTTPError
 from urllib.parse import urlparse
 
 from camera_common import (
@@ -31,6 +32,9 @@ IMAGE_WORKERS = 8
 IMAGE_READ_SIZE = 65536
 MIN_REPLACEMENT_RATIO = 0.50
 USER_AGENT = "WorldLiveCamerasDatabase/1.4"
+
+# Limit detailed diagnostics to avoid excessively large workflow logs.
+MAX_DETAILED_FAILURES = 40
 
 logging.basicConfig(
     level=logging.INFO,
@@ -324,7 +328,6 @@ def parse_catalog(data):
             stats["invalid_coordinates"] += 1
             continue
 
-        # Broad Spain bounds: reject invalid or misplaced coordinates.
         if not (
             35.0 <= latitude <= 45.0
             and -10.0 <= longitude <= 5.0
@@ -379,6 +382,22 @@ def parse_catalog(data):
     return cameras
 
 
+def log_image_failure(camera, reason, details=None):
+    """Log image validation failures with enough context to diagnose them."""
+    camera_id = camera.get("id", "unknown")
+    url = str(camera.get("streamUrl", ""))
+
+    message = (
+        "Image rejected: id=%s reason=%s url=%s"
+        % (camera_id, reason, url[:350])
+    )
+
+    if details:
+        message += " details=" + str(details)[:500]
+
+    log.warning("%s", message)
+
+
 def verify_image(camera):
     try:
         body, headers, final_url = fetch(
@@ -394,32 +413,81 @@ def verify_image(camera):
         )
 
         if not valid_image_url(final_url):
+            log_image_failure(
+                camera,
+                "unsafe_or_unexpected_final_url",
+                {"final_url": str(final_url)[:350]},
+            )
             return None
 
         content_type = str(
             headers.get("Content-Type", "")
-        ).lower()
+        ).lower().split(";", 1)[0].strip()
 
         if (
             "text/html" in content_type
             or "application/json" in content_type
             or "application/xml" in content_type
         ):
+            log_image_failure(
+                camera,
+                "server_returned_document_instead_of_image",
+                {
+                    "content_type": content_type,
+                    "final_url": str(final_url)[:350],
+                    "body_preview": repr(body[:100])[:250],
+                },
+            )
             return None
 
         if content_type and not content_type.startswith("image/"):
+            log_image_failure(
+                camera,
+                "unexpected_content_type",
+                {
+                    "content_type": content_type,
+                    "final_url": str(final_url)[:350],
+                    "body_preview": repr(body[:100])[:250],
+                },
+            )
             return None
 
         if not image_magic(body):
+            log_image_failure(
+                camera,
+                "image_magic_validation_failed",
+                {
+                    "content_type": content_type,
+                    "body_length": len(body),
+                    "first_bytes": body[:24].hex(),
+                    "final_url": str(final_url)[:350],
+                },
+            )
             return None
 
         return camera
 
+    except HTTPError as exc:
+        log_image_failure(
+            camera,
+            "http_error",
+            {
+                "status": exc.code,
+                "reason": str(exc.reason)[:200],
+                "url": str(exc.url)[:350],
+                "headers": str(exc.headers)[:350],
+            },
+        )
+        return None
+
     except Exception as exc:
-        log.debug(
-            "Image probe failed for %s: %s",
-            camera.get("id", "unknown"),
-            str(exc)[:150],
+        log_image_failure(
+            camera,
+            "request_exception",
+            {
+                "exception_type": type(exc).__name__,
+                "error": str(exc)[:300],
+            },
         )
         return None
 
