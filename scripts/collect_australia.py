@@ -675,19 +675,19 @@ def main():
 
     except Exception as exc:
         log(
-            "QLD: collection failed; existing records preserved: "
-            f"{str(exc)[:300]}"
+            "QLD: collection unavailable; existing records preserved. "
+            f"No database changes made: {str(exc)[:300]}"
         )
 
-        return 1
+        return 0
 
     if not found:
         log(
             "QLD: no working cameras; "
-            "existing records preserved"
+            "existing records preserved. No database changes made."
         )
 
-        return 1
+        return 0
 
     old_count = sum(
         1 for camera_id in merged
@@ -699,12 +699,13 @@ def main():
         and len(found) < old_count * MIN_REPLACEMENT_RATIO
     ):
         log(
-            f"QLD: received {len(found)} cameras but "
-            f"{old_count} already exist; below 50% "
-            "safety threshold; preserving old records"
+            f"QLD: received {len(found)} verified cameras but "
+            f"{old_count} already exist; below 50% safety "
+            "threshold. Existing records preserved; "
+            "no database changes made."
         )
 
-        return 1
+        return 0
 
     merged = {
         camera_id: camera
@@ -734,17 +735,27 @@ def main():
     DB.parent.mkdir(parents=True, exist_ok=True)
     temp = DB.with_suffix(".tmp")
 
-    with temp.open("w", encoding="utf-8") as handle:
-        json.dump(
-            output,
-            handle,
-            ensure_ascii=False,
-            indent=2,
-        )
+    try:
+        with temp.open("w", encoding="utf-8") as handle:
+            json.dump(
+                output,
+                handle,
+                ensure_ascii=False,
+                indent=2,
+            )
 
-        handle.write("\n")
+            handle.write("\n")
 
-    temp.replace(DB)
+        temp.replace(DB)
+
+    except Exception:
+        try:
+            if temp.exists():
+                temp.unlink()
+        except OSError:
+            pass
+
+        raise
 
     qld_count = sum(
         1 for camera in cameras
