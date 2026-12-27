@@ -43,7 +43,10 @@ ALLOWED_HOSTS = {
 
 MAX_WORKERS = 10
 MIN_REPLACEMENT_RATIO = 0.50
-STREAM_INTERVAL = 2
+
+# Québec 511 indicates that camera images are refreshed
+# approximately every 2 to 4 minutes.
+STREAM_INTERVAL = 120
 
 CATALOG_TIMEOUT = 90
 DIAGNOSTIC_TIMEOUT = 25
