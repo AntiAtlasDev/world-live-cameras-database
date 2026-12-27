@@ -1,430 +1,442 @@
 
 #!/usr/bin/env python3
-"""Collect Japanese road and river cameras from the official CCD ArcGIS service."""
+"""Collect official Japan CCD road and river camera layers."""
 
 import concurrent.futures
-import logging
-import sys
-from urllib.parse import urlencode
+import math
 
 from camera_common import (
     fetch_json,
     fetch_japan_image,
-    make_camera,
+    log,
     publish_sources,
+    text,
+    valid_point,
 )
 
-BASE_URL = (
+JAPAN_SERVICE = (
     "https://services.arcgis.com/wlVTGRSYTzAbjjiC/"
     "ArcGIS/rest/services/CCD_Camera_ViewMap/FeatureServer"
 )
 
-SOURCE_URL = (
-    "https://services.arcgis.com/wlVTGRSYTzAbjjiC/"
-    "ArcGIS/rest/services/CCD_Camera_ViewMap/FeatureServer"
-)
+JAPAN_BATCH_SIZE = 2000
+JAPAN_IMAGE_WORKERS = 12
+JAPAN_MAX_PAGES = 10000
+MIN_REPLACEMENT_RATIO = 0.50
 
-LAYERS = {
-    "roads": {
-        "layer_id": 1,
-        "source": "japan_roads",
-        "category": "Traffic",
-    },
-    "rivers": {
-        "layer_id": 2,
-        "source": "japan_rivers",
-        "category": "River",
-    },
+PREFIX = {
+    "japan_roads": "japan_roads_",
+    "japan_rivers": "japan_rivers_",
 }
 
-PAGE_SIZE = 2000
-WORKERS = 12
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s",
-)
+def japan_layer_metadata():
+    payload = fetch_json(JAPAN_SERVICE + "?f=pjson")
 
-log = logging.getLogger("collect_japan")
+    if not isinstance(payload, dict):
+        raise ValueError("Invalid Japan ArcGIS service metadata")
 
-
-def arcgis_query(layer_id, parameters):
-    """Execute one ArcGIS REST query."""
-
-    query_url = (
-        f"{BASE_URL}/{layer_id}/query?"
-        + urlencode(parameters)
-    )
-
-    response = fetch_json(query_url)
-
-    if not isinstance(response, dict):
+    if payload.get("error"):
         raise ValueError(
-            f"Layer {layer_id}: invalid ArcGIS response"
-        )
-
-    if response.get("error"):
-        raise ValueError(
-            f"Layer {layer_id}: ArcGIS error: {response['error']}"
-        )
-
-    return response
-
-
-def fetch_layer(layer_id):
-    """Fetch a complete layer using stable OBJECTID pagination."""
-
-    log.info("Fetching Japan layer %d", layer_id)
-
-    features = []
-    last_object_id = 0
-    seen_object_ids = set()
-
-    while True:
-        parameters = {
-            "where": f"OBJECTID > {last_object_id}",
-            "outFields": "*",
-            "returnGeometry": "true",
-            "outSR": "4326",
-            "orderByFields": "OBJECTID ASC",
-            "resultRecordCount": str(PAGE_SIZE),
-            "returnExceededLimitFeatures": "true",
-            "f": "json",
-        }
-
-        response = arcgis_query(
-            layer_id,
-            parameters,
-        )
-
-        page = response.get("features")
-
-        if not isinstance(page, list):
-            raise ValueError(
-                f"Layer {layer_id}: missing features list"
+            "Japan ArcGIS metadata error: "
+            + text(
+                payload["error"].get("message"),
+                "Unknown ArcGIS error"
             )
-
-        if not page:
-            break
-
-        page_ids = []
-
-        for feature in page:
-            if not isinstance(feature, dict):
-                continue
-
-            attributes = feature.get("attributes")
-
-            if not isinstance(attributes, dict):
-                continue
-
-            try:
-                object_id = int(attributes["OBJECTID"])
-            except (KeyError, TypeError, ValueError):
-                continue
-
-            if object_id in seen_object_ids:
-                continue
-
-            seen_object_ids.add(object_id)
-            page_ids.append(object_id)
-            features.append(feature)
-
-        if not page_ids:
-            raise ValueError(
-                f"Layer {layer_id}: pagination made no progress"
-            )
-
-        next_object_id = max(page_ids)
-
-        if next_object_id <= last_object_id:
-            raise ValueError(
-                f"Layer {layer_id}: invalid OBJECTID pagination"
-            )
-
-        last_object_id = next_object_id
-
-        log.info(
-            "Layer %d: collected %d records",
-            layer_id,
-            len(features),
         )
 
-        if len(page) < PAGE_SIZE:
-            break
+    layers = payload.get("layers")
 
-    if not features:
-        raise ValueError(
-            f"Layer {layer_id}: returned no camera records"
-        )
+    if not isinstance(layers, list) or not layers:
+        raise ValueError("Japan ArcGIS service returned no layers")
 
-    log.info(
-        "Layer %d completed: %d records",
-        layer_id,
-        len(features),
-    )
-
-    return features
+    return layers
 
 
-def extract_image_url(attributes):
-    """Find a usable image URL in the feature attributes."""
+def choose_japan_layers():
+    """Resolve road and river layer IDs from official metadata."""
 
-    if not isinstance(attributes, dict):
-        return None
+    layers = japan_layer_metadata()
+    selected = {}
 
-    preferred_fields = (
-        "PhotoURL",
-        "photourl",
-        "photo_url",
-        "ImageURL",
-        "imageurl",
-        "image_url",
-        "URL",
-        "url",
-        "ViewURL",
-        "viewurl",
-    )
-
-    checked = set()
-
-    for field in preferred_fields:
-        value = attributes.get(field)
-
-        if isinstance(value, str) and value.strip():
-            checked.add(value.strip())
-            return value.strip()
-
-    for value in attributes.values():
-        if not isinstance(value, str):
+    for layer in layers:
+        if not isinstance(layer, dict):
             continue
 
-        value = value.strip()
+        name = text(layer.get("name")).lower()
+        layer_id = layer.get("id")
 
-        if value in checked:
+        if layer_id is None:
             continue
 
-        if value.lower().startswith(("https://", "http://")):
-            return value
+        try:
+            layer_id = int(layer_id)
+        except (TypeError, ValueError):
+            continue
 
-    return None
+        if "road" in name or "道路" in name:
+            selected["japan_roads"] = layer_id
+
+        elif (
+            "river" in name
+            or "川" in name
+            or "河川" in name
+        ):
+            selected["japan_rivers"] = layer_id
+
+    # Preserve the original implementation's fallback IDs.
+    selected.setdefault("japan_roads", 1)
+    selected.setdefault("japan_rivers", 2)
+
+    log(
+        "Japan ArcGIS layers: "
+        f"roads={selected['japan_roads']}, "
+        f"rivers={selected['japan_rivers']}"
+    )
+
+    return selected
 
 
-def feature_to_candidate(feature, layer_name):
-    """Convert an ArcGIS feature into a normalized candidate."""
+def make_japan_camera(source, feature, layer_id):
+    """Convert one CCD ArcGIS feature into a camera record."""
 
     if not isinstance(feature, dict):
         return None
 
-    attributes = feature.get("attributes")
-    geometry = feature.get("geometry")
+    attrs = feature.get("attributes") or {}
+    geometry = feature.get("geometry") or {}
 
-    if not isinstance(attributes, dict):
+    if not isinstance(attrs, dict):
         return None
 
     if not isinstance(geometry, dict):
         return None
 
-    try:
-        latitude = float(geometry["y"])
-        longitude = float(geometry["x"])
-    except (KeyError, TypeError, ValueError):
+    object_id = text(
+        attrs.get("OBJECTID")
+        or attrs.get("ObjectId")
+        or attrs.get("objectid")
+    )
+
+    if not object_id:
         return None
 
-    if not (-90 <= latitude <= 90):
-        return None
-
-    if not (-180 <= longitude <= 180):
-        return None
-
-    try:
-        object_id = int(attributes["OBJECTID"])
-    except (KeyError, TypeError, ValueError):
-        return None
-
-    image_url = extract_image_url(attributes)
+    image_url = text(
+        attrs.get("PhotoURL")
+        or attrs.get("PHOTOURL")
+        or attrs.get("photoUrl")
+        or attrs.get("photourl")
+    )
 
     if not image_url:
         return None
 
-    name = (
-        attributes.get("title")
-        or attributes.get("Title")
-        or attributes.get("name")
-        or attributes.get("Name")
-        or f"Japan {layer_name} camera {object_id}"
+    x = geometry.get("x")
+    y = geometry.get("y")
+
+    try:
+        x = float(x) if x is not None else None
+    except (TypeError, ValueError):
+        x = None
+
+    try:
+        y = float(y) if y is not None else None
+    except (TypeError, ValueError):
+        y = None
+
+    if x is None:
+        value = attrs.get("longitude") or attrs.get("LONGITUDE")
+        try:
+            x = float(value) if value is not None else None
+        except (TypeError, ValueError):
+            x = None
+
+    if y is None:
+        value = attrs.get("latitude") or attrs.get("LATITUDE")
+        try:
+            y = float(value) if value is not None else None
+        except (TypeError, ValueError):
+            y = None
+
+    spatial_ref = geometry.get("spatialReference") or {}
+
+    if not isinstance(spatial_ref, dict):
+        spatial_ref = {}
+
+    wkid = (
+        spatial_ref.get("latestWkid")
+        or spatial_ref.get("wkid")
     )
 
-    description = (
-        attributes.get("discription")
-        or attributes.get("description")
-        or ""
+    try:
+        wkid = int(wkid) if wkid is not None else None
+    except (TypeError, ValueError):
+        return None
+
+    # Reject unknown projected coordinate systems.
+    if wkid not in (None, 4326, 102100, 3857):
+        return None
+
+    if wkid in (102100, 3857) and x is not None and y is not None:
+        try:
+            lon = x / 20037508.34 * 180.0
+
+            lat = math.degrees(
+                2.0 * math.atan(
+                    math.exp(y / 6378137.0)
+                ) - math.pi / 2.0
+            )
+        except (ValueError, OverflowError):
+            return None
+    else:
+        lon, lat = x, y
+
+    if not valid_point(lat, lon):
+        return None
+
+    name = text(
+        attrs.get("title")
+        or attrs.get("Title")
+        or attrs.get("name")
+        or attrs.get("Name"),
+        f"Japan Camera {object_id}"
+    )
+
+    # Preserve the original source field spelling.
+    description = text(
+        attrs.get("discription")
+        or attrs.get("description")
+        or attrs.get("Description")
+    )
+
+    if description and name == f"Japan Camera {object_id}":
+        name = description
+
+    category = (
+        "Traffic"
+        if source == "japan_roads"
+        else "River"
     )
 
     return {
-        "camera_id": f"{layer_name}_{object_id}",
-        "name": str(name),
-        "latitude": latitude,
-        "longitude": longitude,
-        "image_url": image_url,
-        "description": str(description),
-        "layer": layer_name,
+        "id": PREFIX[source] + object_id,
+        "name": name,
+        "country": "Japan",
+        "city": "Japan",
+        "category": category,
+        "streamUrl": image_url,
+        "latitude": lat,
+        "longitude": lon,
+        "streamType": "IMAGE",
+        "attribution": "Japan CCD Camera ViewMap",
+        "sourceUrl": f"{JAPAN_SERVICE}/{layer_id}",
+        "imageUpdateIntervalMinutes": 2,
     }
 
 
-def validate_candidate(candidate):
-    """Validate the image and create a standard camera record."""
+def collect_japan_layer(source, layer_id):
+    """Collect one layer using stable OBJECTID pagination."""
 
-    image_url = candidate["image_url"]
+    result = []
+    offset = 0
+    seen_page_ids = set()
+    seen_streams = set()
 
-    if not fetch_japan_image(image_url):
-        return None
+    base = f"{JAPAN_SERVICE}/{layer_id}/query"
 
-    layer = LAYERS[candidate["layer"]]
-
-    return make_camera(
-        source=layer["source"],
-        camera_id=candidate["camera_id"],
-        name=candidate["name"],
-        country="Japan",
-        city="Japan",
-        category=layer["category"],
-        url=image_url,
-        lat=candidate["latitude"],
-        lon=candidate["longitude"],
-        source_url=SOURCE_URL,
-        declared="IMAGE",
-        interval=5,
-    )
-
-
-def collect_layer(features, layer_name):
-    """Extract, deduplicate, and validate one camera layer."""
-
-    candidates = []
-    seen_urls = set()
-
-    for feature in features:
-        candidate = feature_to_candidate(
-            feature,
-            layer_name,
+    for page_number in range(JAPAN_MAX_PAGES):
+        params = (
+            "?where=1%3D1"
+            "&outFields=*"
+            "&returnGeometry=true"
+            "&outSR=4326"
+            "&orderByFields=OBJECTID%20ASC"
+            f"&resultOffset={offset}"
+            f"&resultRecordCount={JAPAN_BATCH_SIZE}"
+            "&f=json"
         )
 
-        if not candidate:
-            continue
+        payload = fetch_json(base + params)
 
-        normalized_url = candidate["image_url"].strip()
-
-        if normalized_url in seen_urls:
-            continue
-
-        seen_urls.add(normalized_url)
-        candidates.append(candidate)
-
-    if not candidates:
-        raise ValueError(
-            f"Japan {layer_name}: no valid candidates found"
-        )
-
-    log.info(
-        "Japan %s: %d unique image candidates",
-        layer_name,
-        len(candidates),
-    )
-
-    verified = []
-
-    with concurrent.futures.ThreadPoolExecutor(
-        max_workers=WORKERS
-    ) as executor:
-
-        futures = [
-            executor.submit(
-                validate_candidate,
-                candidate,
+        if not isinstance(payload, dict):
+            raise ValueError(
+                f"Japan layer {layer_id}: invalid ArcGIS response"
             )
-            for candidate in candidates
-        ]
 
-        for future in concurrent.futures.as_completed(futures):
-            try:
-                camera = future.result()
+        if payload.get("error"):
+            error = payload.get("error")
 
-                if camera:
-                    verified.append(camera)
+            if isinstance(error, dict):
+                message = text(
+                    error.get("message"),
+                    "ArcGIS query error"
+                )
+            else:
+                message = "ArcGIS query error"
 
-            except Exception as exc:
-                log.warning(
-                    "Japan %s camera validation failed: %s",
-                    layer_name,
-                    exc,
+            raise ValueError(
+                f"Japan layer {layer_id}: {message}"
+            )
+
+        features = payload.get("features")
+
+        if not isinstance(features, list):
+            raise ValueError(
+                f"Japan layer {layer_id}: missing features array"
+            )
+
+        if not features:
+            break
+
+        page_ids = []
+        candidates = []
+
+        for feature in features:
+            if not isinstance(feature, dict):
+                continue
+
+            attrs = feature.get("attributes") or {}
+
+            if isinstance(attrs, dict):
+                oid = text(
+                    attrs.get("OBJECTID")
+                    or attrs.get("ObjectId")
+                    or attrs.get("objectid")
                 )
 
-    if not verified:
-        raise ValueError(
-            f"Japan {layer_name}: no cameras passed validation"
+                if oid:
+                    page_ids.append(oid)
+
+            camera = make_japan_camera(
+                source,
+                feature,
+                layer_id
+            )
+
+            if not camera:
+                continue
+
+            stream_key = camera["streamUrl"].strip().lower()
+
+            if stream_key in seen_streams:
+                continue
+
+            seen_streams.add(stream_key)
+            candidates.append(camera)
+
+        page_signature = tuple(page_ids)
+
+        if (
+            page_signature
+            and page_signature in seen_page_ids
+        ):
+            raise RuntimeError(
+                f"Japan {source}: repeated ArcGIS page "
+                f"detected at offset {offset}"
+            )
+
+        if page_signature:
+            seen_page_ids.add(page_signature)
+
+        result.extend(candidates)
+
+        log(
+            f"Japan {source}: page {page_number + 1}, "
+            f"{len(features)} features, "
+            f"{len(result)} unique candidates"
         )
 
-    log.info(
-        "Japan %s: accepted %d/%d cameras",
-        layer_name,
-        len(verified),
-        len(candidates),
+        if len(features) < JAPAN_BATCH_SIZE:
+            break
+
+        offset += len(features)
+
+    else:
+        raise RuntimeError(
+            f"Japan layer {layer_id}: "
+            "reached pagination safety limit"
+        )
+
+    # Japan allows public HTTP and HTTPS image URLs.
+    # Do not use make_camera() here because its shared stream
+    # validator intentionally requires HTTPS.
+    def validate_image(camera):
+        if fetch_japan_image(camera["streamUrl"]):
+            return camera
+        return None
+
+    accepted = []
+
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=JAPAN_IMAGE_WORKERS
+    ) as executor:
+        for camera in executor.map(
+            validate_image,
+            result
+        ):
+            if camera:
+                accepted.append(camera)
+
+    log(
+        f"Japan {source}: {len(accepted)} image URLs validated "
+        f"from {len(result)} unique candidates"
     )
 
-    return verified
+    return accepted
+
+
+def collect_japan():
+    """Collect both Japan layers before allowing either to be published."""
+
+    layers = choose_japan_layers()
+    result = {}
+
+    for source in ("japan_roads", "japan_rivers"):
+        if source not in layers:
+            raise ValueError(
+                f"Japan layer not found: {source}"
+            )
+
+        result[source] = collect_japan_layer(
+            source,
+            layers[source]
+        )
+
+    return result
 
 
 def main():
     try:
-        # Both layers must be fetched successfully before publishing.
-        roads_features = fetch_layer(
-            LAYERS["roads"]["layer_id"]
-        )
+        # Both layers must finish successfully before publishing.
+        results = collect_japan()
 
-        rivers_features = fetch_layer(
-            LAYERS["rivers"]["layer_id"]
-        )
+        if not isinstance(results, dict):
+            raise ValueError("Japan collector returned invalid result")
 
-        # Validate both layers before changing the database.
-        roads = collect_layer(
-            roads_features,
-            "roads",
-        )
+        for source in ("japan_roads", "japan_rivers"):
+            if not isinstance(results.get(source), list):
+                raise ValueError(
+                    f"{source} returned an invalid result"
+                )
 
-        rivers = collect_layer(
-            rivers_features,
-            "rivers",
-        )
-
-        # Publish both sources together.
         publish_sources(
-            {
-                "japan_roads": roads,
-                "japan_rivers": rivers,
-            },
+            results,
             replacement_ratios={
-                "japan_roads": 0.50,
-                "japan_rivers": 0.50,
+                "japan_roads": MIN_REPLACEMENT_RATIO,
+                "japan_rivers": MIN_REPLACEMENT_RATIO,
             },
-        )
-
-        log.info(
-            "Japan collection completed: roads=%d, rivers=%d",
-            len(roads),
-            len(rivers),
         )
 
         return 0
 
-    except Exception:
-        log.exception(
-            "Japan collection failed; existing road and river "
-            "camera records were preserved"
+    except Exception as exc:
+        log(
+            "Japan collection failed; "
+            "previous road and river records preserved: "
+            f"{exc}"
         )
-
         return 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())
