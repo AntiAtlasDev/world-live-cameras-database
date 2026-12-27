@@ -2,7 +2,9 @@
 #!/usr/bin/env python3
 """Collect verified Madrid Calle 30 traffic cameras."""
 
+import hashlib
 import logging
+import math
 import re
 import time
 import xml.etree.ElementTree as ET
@@ -16,6 +18,7 @@ from camera_common import (
     is_public_https,
     publish_sources,
 )
+
 
 CATALOG_URL = "https://mc30.es/xml-data/camaras.xml"
 
@@ -114,6 +117,29 @@ def valid_image_url(url):
         return False
 
 
+def make_camera_id(name, image_url):
+    """
+    Generate a stable camera ID.
+
+    The URL hash prevents collisions when different cameras
+    have identical display names.
+    """
+    safe_name = re.sub(
+        r"[^A-Za-z0-9_-]+",
+        "_",
+        name.strip(),
+    ).strip("_")[:55]
+
+    if not safe_name:
+        safe_name = "camera"
+
+    url_hash = hashlib.sha256(
+        image_url.strip().encode("utf-8")
+    ).hexdigest()[:12]
+
+    return PREFIX + safe_name + "_" + url_hash
+
+
 def fetch_catalog():
     """Download the official XML catalog with retries."""
     log.info("Downloading official Madrid XML catalog")
@@ -138,7 +164,8 @@ def fetch_catalog():
 
             if (
                 parsed_final_url.scheme.lower() != "https"
-                or parsed_final_url.hostname != "mc30.es"
+                or not parsed_final_url.hostname
+                or parsed_final_url.hostname.lower() != "mc30.es"
             ):
                 raise RuntimeError(
                     "Unexpected catalog redirect: {}".format(
@@ -171,6 +198,11 @@ def fetch_catalog():
                 "Madrid catalog downloaded: %d bytes; content-type=%s",
                 len(body),
                 content_type or "unknown",
+            )
+
+            log.info(
+                "XML root element: %s",
+                local_name(root.tag),
             )
 
             return root
@@ -214,7 +246,7 @@ def parse_coordinates(element):
         "Position",
     )
 
-    coordinate_root = position or element
+    coordinate_root = position if position is not None else element
 
     latitude_text = get_text(
         coordinate_root,
@@ -240,8 +272,13 @@ def parse_coordinates(element):
     except (TypeError, ValueError):
         return None, None
 
-    # Madrid metropolitan area. This also rejects invalid
-    # coordinate systems and accidental zero coordinates.
+    if not (
+        math.isfinite(latitude)
+        and math.isfinite(longitude)
+    ):
+        return None, None
+
+    # Madrid metropolitan area.
     if not (
         40.0 <= latitude <= 40.8
         and -4.2 <= longitude <= -3.2
@@ -254,7 +291,8 @@ def parse_coordinates(element):
 def parse_catalog(root):
     """Parse camera records from the official Madrid XML."""
     cameras = []
-    seen = set()
+    seen_urls = set()
+    seen_ids = set()
 
     camera_elements = [
         element
@@ -283,9 +321,11 @@ def parse_catalog(root):
         return cameras
 
     missing_coordinates = 0
+    invalid_coordinates = 0
     missing_names = 0
     missing_urls = 0
     invalid_urls = 0
+    duplicate_urls = 0
 
     for element in camera_elements:
         latitude, longitude = parse_coordinates(element)
@@ -306,12 +346,11 @@ def parse_catalog(root):
             missing_names += 1
             continue
 
-        # Prefer URL, but support Fichero as an alternative
-        # when the source exposes the direct image there.
+        # Fichero contains a file name, not the image URL.
+        # URL is the documented field containing the address.
         image_url = get_text(
             element,
             "URL",
-            "Fichero",
             "ImageUrl",
             "StillImageUrl",
         )
@@ -320,30 +359,32 @@ def parse_catalog(root):
             missing_urls += 1
             continue
 
+        image_url = image_url.strip()
+
         if not valid_image_url(image_url):
             invalid_urls += 1
             continue
 
-        identity = (
-            name.lower(),
-            image_url.lower(),
+        normalized_url = image_url.rstrip("/").lower()
+
+        if normalized_url in seen_urls:
+            duplicate_urls += 1
+            continue
+
+        camera_id = make_camera_id(
+            name,
+            image_url,
         )
 
-        if identity in seen:
+        if camera_id in seen_ids:
+            log.warning(
+                "Duplicate generated camera ID: %s",
+                camera_id,
+            )
             continue
 
-        seen.add(identity)
-
-        safe_name = re.sub(
-            r"[^A-Za-z0-9_-]+",
-            "_",
-            name.strip(),
-        ).strip("_")[:65]
-
-        if not safe_name:
-            continue
-
-        camera_id = PREFIX + safe_name
+        seen_urls.add(normalized_url)
+        seen_ids.add(camera_id)
 
         cameras.append({
             "id": camera_id,
@@ -363,13 +404,15 @@ def parse_catalog(root):
     log.info(
         "Madrid parsing summary: total=%d, valid=%d, "
         "missing_coordinates=%d, missing_names=%d, "
-        "missing_urls=%d, invalid_urls=%d",
+        "missing_urls=%d, invalid_urls=%d, "
+        "duplicate_urls=%d",
         len(camera_elements),
         len(cameras),
         missing_coordinates,
         missing_names,
         missing_urls,
         invalid_urls,
+        duplicate_urls,
     )
 
     return cameras
