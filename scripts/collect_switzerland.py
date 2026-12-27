@@ -175,7 +175,9 @@ def fetch_page(offset):
             "SITG features array missing"
         )
 
-    return features
+    exceeded = result.get("exceededTransferLimit") is True
+
+    return features, exceeded
 
 
 def fetch_catalog():
@@ -189,12 +191,14 @@ def fetch_catalog():
     for page in range(MAX_PAGES):
         offset = page * PAGE_SIZE
 
-        features = fetch_page(offset)
+        features, exceeded = fetch_page(offset)
 
         log.info(
-            "Page %d: received %d records",
+            "Page %d: received %d records; "
+            "exceededTransferLimit=%s",
             page + 1,
             len(features),
+            exceeded,
         )
 
         for feature in features:
@@ -221,8 +225,21 @@ def fetch_catalog():
             seen.add(object_id)
             all_features.append(feature)
 
-        if len(features) < PAGE_SIZE:
+        # ArcGIS may indicate that more records exist even when
+        # the returned page contains fewer than PAGE_SIZE records.
+        has_more = exceeded or len(features) == PAGE_SIZE
+
+        if not has_more:
             break
+
+        if page == MAX_PAGES - 1:
+            raise RuntimeError(
+                "SITG pagination limit reached after {} pages; "
+                "additional records may remain. "
+                "Refusing to publish an incomplete catalog.".format(
+                    MAX_PAGES
+                )
+            )
 
         time.sleep(1)
 
@@ -232,7 +249,7 @@ def fetch_catalog():
         )
 
     log.info(
-        "Total SITG records: %d",
+        "Total unique SITG records: %d",
         len(all_features),
     )
 
@@ -279,8 +296,8 @@ def parse_feature(feature):
         "Geneva Traffic Camera",
     )
 
-    # Support the actual SITG directional image fields,
-    # as well as older or alternate field names.
+    # The current legacy MapServer exposes IMAGE and DIRECTION.
+    # The alternative names also support compatible SITG schemas.
     image_fields = [
         (
             "aller",
