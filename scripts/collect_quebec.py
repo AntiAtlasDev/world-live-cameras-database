@@ -1,6 +1,6 @@
 
 #!/usr/bin/env python3
-"""Collect official Québec 511 traffic camera images."""
+"""Collect official Québec 511 traffic camera streams."""
 
 import re
 from urllib.parse import urlparse
@@ -32,9 +32,23 @@ SOURCE_URL = (
     "recherche/dataset/camera-de-circulation"
 )
 
-MAX_WORKERS = 16
+ALLOWED_HOSTS = {
+    "www.quebec511.info",
+    "quebec511.info",
+    "ws.mapserver.transports.gouv.qc.ca",
+}
+
+MAX_WORKERS = 12
 MIN_REPLACEMENT_RATIO = 0.50
-IMAGE_INTERVAL = 1
+STREAM_INTERVAL = 2
+
+
+def normalize_key(value):
+    return re.sub(
+        r"[^a-z0-9]",
+        "",
+        str(value).lower()
+    )
 
 
 def safe_id(value):
@@ -46,14 +60,74 @@ def safe_id(value):
         value
     ).strip("_")
 
-    return value
+    return value[:100]
 
 
 def get_property(properties, *names):
+    normalized = {
+        normalize_key(key): value
+        for key, value in properties.items()
+    }
+
     for name in names:
-        value = properties.get(name)
+        value = normalized.get(normalize_key(name))
 
         if value is not None and text(value):
+            return value
+
+    return None
+
+
+def find_camera_url(properties):
+    """Find a published URL field without constructing a URL."""
+
+    preferred_names = (
+        "url-image-en-direct",
+        "url_video",
+        "url-video",
+        "url_flux",
+        "url-camera",
+        "url",
+        "image_url",
+        "video_url",
+        "stream_url",
+        "flux_video",
+    )
+
+    value = get_property(properties, *preferred_names)
+
+    if value:
+        parsed = urlparse(text(value))
+
+        if parsed.scheme.lower() in ("http", "https"):
+            return text(value)
+
+    # Fallback: inspect URL-like values in fields whose names
+    # indicate a camera, image, video, stream, or feed.
+    for key, raw_value in properties.items():
+        key_name = normalize_key(key)
+
+        if not any(
+            marker in key_name
+            for marker in (
+                "url",
+                "image",
+                "video",
+                "flux",
+                "camera",
+                "stream",
+            )
+        ):
+            continue
+
+        value = text(raw_value)
+
+        if not value:
+            continue
+
+        parsed = urlparse(value)
+
+        if parsed.scheme.lower() in ("http", "https"):
             return value
 
     return None
@@ -81,27 +155,31 @@ def parse_candidate(feature):
         return None
 
     try:
-        lon = float(coordinates[0])
-        lat = float(coordinates[1])
+        longitude = float(coordinates[0])
+        latitude = float(coordinates[1])
     except (TypeError, ValueError):
         return None
 
-    # GeoJSON coordinates must be longitude, latitude.
     if not (
-        44.0 <= lat <= 63.0
-        and -80.0 <= lon <= -57.0
+        44.0 <= latitude <= 63.0
+        and -80.0 <= longitude <= -57.0
     ):
         return None
 
-    camera_id = safe_id(
-        get_property(
-            properties,
-            "NumeroCamera",
-            "IDEcamera",
-            "id",
-            "ID"
-        )
+    raw_id = get_property(
+        properties,
+        "NumeroCamera",
+        "IDEcamera",
+        "id",
+        "ID",
+        "OBJECTID",
+        "objectid",
     )
+
+    if raw_id is None:
+        raw_id = feature.get("id")
+
+    camera_id = safe_id(raw_id)
 
     name = text(
         get_property(
@@ -109,20 +187,18 @@ def parse_candidate(feature):
             "titre",
             "DescriptionLocalisationFr",
             "DescriptionLocalisationEn",
-            "nom"
+            "nom",
+            "name",
+            "description",
         )
     )
 
-    image_url = text(
-        get_property(
-            properties,
-            "url-image-en-direct"
-        )
-    )
+    if not name:
+        name = "Québec Traffic Camera " + camera_id
 
-    # Only accept a published direct image URL.
-    # Do not construct video URLs from camera IDs.
-    if not camera_id or not image_url or not name:
+    image_url = find_camera_url(properties)
+
+    if not camera_id or not image_url:
         return None
 
     parsed = urlparse(image_url)
@@ -132,17 +208,8 @@ def parse_candidate(feature):
         or not parsed.hostname
         or parsed.username
         or parsed.password
+        or parsed.hostname.lower() not in ALLOWED_HOSTS
     ):
-        return None
-
-    # Avoid unexpected hosts and unrelated external URLs.
-    allowed_hosts = {
-        "www.quebec511.info",
-        "quebec511.info",
-        "ws.mapserver.transports.gouv.qc.ca",
-    }
-
-    if parsed.hostname.lower() not in allowed_hosts:
         return None
 
     city = text(
@@ -154,9 +221,9 @@ def parse_candidate(feature):
             "Ville",
             "ville",
             "Route",
-            "route"
+            "route",
         ),
-        "Québec"
+        "Québec",
     )
 
     return {
@@ -164,8 +231,8 @@ def parse_candidate(feature):
         "name": name,
         "city": city,
         "url": image_url,
-        "lat": lat,
-        "lon": lon,
+        "lat": latitude,
+        "lon": longitude,
     }
 
 
@@ -174,7 +241,7 @@ def collect_catalog():
 
     payload = fetch_json(
         CATALOG_URL,
-        timeout=60
+        timeout=90,
     )
 
     if not isinstance(payload, dict):
@@ -189,6 +256,24 @@ def collect_catalog():
             "Québec: GeoJSON features are missing"
         )
 
+    if not features:
+        raise RuntimeError(
+            "Québec: official catalog returned no features"
+        )
+
+    # Diagnostic: print actual field names once, without
+    # dumping all camera records or their full URLs.
+    first_properties = (
+        features[0].get("properties")
+        if isinstance(features[0], dict)
+        else {}
+    ) or {}
+
+    log(
+        "Québec: catalog property fields: "
+        + ", ".join(str(key) for key in first_properties.keys())
+    )
+
     candidates = []
     seen_ids = set()
     seen_urls = set()
@@ -202,31 +287,32 @@ def collect_catalog():
         camera_id = camera["id"]
         image_url = camera["url"]
 
-        if camera_id in seen_ids:
-            continue
-
-        if image_url in seen_urls:
+        if camera_id in seen_ids or image_url in seen_urls:
             continue
 
         seen_ids.add(camera_id)
         seen_urls.add(image_url)
-
         candidates.append(camera)
 
     log(
-        f"Québec: {len(candidates)} direct-image "
-        f"camera candidates from {len(features)} features"
+        "Québec: found {} URL candidates from {} features".format(
+            len(candidates),
+            len(features),
+        )
     )
 
     if not candidates:
         raise RuntimeError(
-            "Québec: no direct image camera URLs found"
+            "Québec: no supported HTTPS camera URLs found; "
+            "check the logged property field names"
         )
 
     return candidates
 
 
 def validate_camera(item):
+    # Empty declared type lets camera_common identify the
+    # actual response as IMAGE, HLS, MJPEG, or MP4.
     return make_camera(
         source=SOURCE,
         camera_id=item["id"],
@@ -238,8 +324,8 @@ def validate_camera(item):
         lat=item["lat"],
         lon=item["lon"],
         source_url=SOURCE_URL,
-        declared="IMAGE",
-        interval=IMAGE_INTERVAL,
+        declared="",
+        interval=STREAM_INTERVAL,
     )
 
 
@@ -249,17 +335,19 @@ def collect_cameras():
     cameras = run_parallel(
         candidates,
         validate_camera,
-        max_workers=MAX_WORKERS
+        max_workers=MAX_WORKERS,
     )
 
     if not cameras:
         raise RuntimeError(
-            "Québec: no camera images passed validation"
+            "Québec: no camera URLs passed stream validation"
         )
 
     log(
-        f"Québec: validated {len(cameras)} "
-        f"working images from {len(candidates)} candidates"
+        "Québec: validated {} working streams from {} candidates".format(
+            len(cameras),
+            len(candidates),
+        )
     )
 
     return cameras
@@ -272,13 +360,15 @@ def main():
         result = publish_sources(
             {"quebec": cameras},
             replacement_ratios={
-                "quebec": MIN_REPLACEMENT_RATIO
-            }
+                "quebec": MIN_REPLACEMENT_RATIO,
+            },
         )
 
         log(
             "Québec: publishing completed; "
-            f"database contains {result['cameraCount']} cameras"
+            "database contains {} cameras".format(
+                result["cameraCount"]
+            )
         )
 
         return 0
