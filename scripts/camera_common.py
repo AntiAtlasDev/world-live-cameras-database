@@ -48,6 +48,7 @@ PREFIX = {
     "switzerland": "switzerland_",
     "quebec": "quebec_",
     "hong_kong": "hong_kong_",
+    "madrid_m30": "es_madrid_m30_",
 }
 
 ATTRIBUTION = {
@@ -65,6 +66,7 @@ ATTRIBUTION = {
     "switzerland": "Canton de Genève – SITG",
     "quebec": "Ministère des Transports et de la Mobilité durable – Québec 511",
     "hong_kong": "Transport Department, Hong Kong SAR Government – DATA.GOV.HK",
+    "madrid_m30": "Madrid Calle 30, S.A. / Ayuntamiento de Madrid",
 }
 
 _dns_cache = {}
