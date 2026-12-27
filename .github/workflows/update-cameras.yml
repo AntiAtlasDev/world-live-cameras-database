@@ -93,6 +93,12 @@ jobs:
         run: |
           python scripts/collect_spain.py
 
+      - name: Collect French cameras
+        id: collect-france
+        continue-on-error: true
+        run: |
+          python scripts/collect_france.py
+
       - name: Collect Irish cameras
         id: collect-ireland
         continue-on-error: true
@@ -184,7 +190,7 @@ jobs:
           exit 1
 
       - name: Report collection failures
-        if: always() && (steps.collect-ontario.outcome == 'failure' || steps.collect-tfl.outcome == 'failure' || steps.collect-nsw.outcome == 'failure' || steps.collect-caltrans.outcome == 'failure' || steps.collect-japan.outcome == 'failure' || steps.collect-australia.outcome == 'failure' || steps.collect-germany.outcome == 'failure' || steps.collect-finland.outcome == 'failure' || steps.collect-spain.outcome == 'failure' || steps.collect-ireland.outcome == 'failure' || steps.collect-norway.outcome == 'failure' || steps.collect-taiwan.outcome == 'failure' || steps.collect-croatia.outcome == 'failure' || steps.collect-poland.outcome == 'failure' || steps.collect-iceland.outcome == 'failure' || steps.collect-estonia.outcome == 'failure')
+        if: always() && (steps.collect-ontario.outcome == 'failure' || steps.collect-tfl.outcome == 'failure' || steps.collect-nsw.outcome == 'failure' || steps.collect-caltrans.outcome == 'failure' || steps.collect-japan.outcome == 'failure' || steps.collect-australia.outcome == 'failure' || steps.collect-germany.outcome == 'failure' || steps.collect-finland.outcome == 'failure' || steps.collect-spain.outcome == 'failure' || steps.collect-france.outcome == 'failure' || steps.collect-ireland.outcome == 'failure' || steps.collect-norway.outcome == 'failure' || steps.collect-taiwan.outcome == 'failure' || steps.collect-croatia.outcome == 'failure' || steps.collect-poland.outcome == 'failure' || steps.collect-iceland.outcome == 'failure' || steps.collect-estonia.outcome == 'failure')
         run: |
           echo "WARNING: One or more camera collectors failed."
 
@@ -222,6 +228,10 @@ jobs:
 
           if [ "${{ steps.collect-spain.outcome }}" = "failure" ]; then
             echo "Spanish camera collection failed."
+          fi
+
+          if [ "${{ steps.collect-france.outcome }}" = "failure" ]; then
+            echo "French camera collection failed."
           fi
 
           if [ "${{ steps.collect-ireland.outcome }}" = "failure" ]; then
