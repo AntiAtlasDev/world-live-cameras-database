@@ -29,11 +29,13 @@ ATTRIBUTION = "Ayuntamiento de Vitoria-Gasteiz"
 TIMEOUT = 45
 CATALOG_RETRIES = 4
 IMAGE_WORKERS = 8
-IMAGE_READ_SIZE = 65536
+
+# Increased because the image server may ignore the HTTP Range header.
+IMAGE_READ_SIZE = 2 * 1024 * 1024
+
 MIN_REPLACEMENT_RATIO = 0.50
 USER_AGENT = "WorldLiveCamerasDatabase/1.4"
 
-# Limit detailed diagnostics to avoid excessively large workflow logs.
 MAX_DETAILED_FAILURES = 40
 
 logging.basicConfig(
