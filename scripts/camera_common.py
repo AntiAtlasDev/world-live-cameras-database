@@ -44,6 +44,7 @@ PREFIX = {
     "estonia": "estonia_",
     "poland": "poland_",
     "france": "france_",
+    "singapore": "singapore_",
 }
 
 ATTRIBUTION = {
@@ -57,6 +58,7 @@ ATTRIBUTION = {
     "estonia": "Transpordiamet – Tark Tee",
     "poland": "Zarząd Dróg Wojewódzkich w Krakowie",
     "france": "Métropole de Lyon – CRITER",
+    "singapore": "Land Transport Authority (LTA), data.gov.sg",
 }
 
 _dns_cache = {}
