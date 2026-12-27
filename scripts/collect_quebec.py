@@ -6,6 +6,7 @@ import re
 from urllib.parse import urlparse
 
 from camera_common import (
+    fetch,
     fetch_json,
     log,
     make_camera,
@@ -38,7 +39,7 @@ ALLOWED_HOSTS = {
     "ws.mapserver.transports.gouv.qc.ca",
 }
 
-MAX_WORKERS = 12
+MAX_WORKERS = 10
 MIN_REPLACEMENT_RATIO = 0.50
 STREAM_INTERVAL = 2
 
@@ -47,7 +48,7 @@ def normalize_key(value):
     return re.sub(
         r"[^a-z0-9]",
         "",
-        str(value).lower()
+        str(value).lower(),
     )
 
 
@@ -57,7 +58,7 @@ def safe_id(value):
     value = re.sub(
         r"[^a-z0-9_.-]+",
         "_",
-        value
+        value,
     ).strip("_")
 
     return value[:100]
@@ -78,59 +79,24 @@ def get_property(properties, *names):
     return None
 
 
-def find_camera_url(properties):
-    """Find a published URL field without constructing a URL."""
+def normalize_camera_url(value):
+    value = text(value)
 
-    preferred_names = (
-        "url-image-en-direct",
-        "url_video",
-        "url-video",
-        "url_flux",
-        "url-camera",
-        "url",
-        "image_url",
-        "video_url",
-        "stream_url",
-        "flux_video",
-    )
+    if not value:
+        return None
 
-    value = get_property(properties, *preferred_names)
+    parsed = urlparse(value)
 
-    if value:
-        parsed = urlparse(text(value))
+    if (
+        parsed.scheme.lower() != "https"
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.hostname.lower() not in ALLOWED_HOSTS
+    ):
+        return None
 
-        if parsed.scheme.lower() in ("http", "https"):
-            return text(value)
-
-    # Fallback: inspect URL-like values in fields whose names
-    # indicate a camera, image, video, stream, or feed.
-    for key, raw_value in properties.items():
-        key_name = normalize_key(key)
-
-        if not any(
-            marker in key_name
-            for marker in (
-                "url",
-                "image",
-                "video",
-                "flux",
-                "camera",
-                "stream",
-            )
-        ):
-            continue
-
-        value = text(raw_value)
-
-        if not value:
-            continue
-
-        parsed = urlparse(value)
-
-        if parsed.scheme.lower() in ("http", "https"):
-            return value
-
-    return None
+    return value
 
 
 def parse_candidate(feature):
@@ -155,73 +121,66 @@ def parse_candidate(feature):
         return None
 
     try:
-        longitude = float(coordinates[0])
-        latitude = float(coordinates[1])
+        lon = float(coordinates[0])
+        lat = float(coordinates[1])
     except (TypeError, ValueError):
         return None
 
     if not (
-        44.0 <= latitude <= 63.0
-        and -80.0 <= longitude <= -57.0
+        44.0 <= lat <= 63.0
+        and -80.0 <= lon <= -57.0
     ):
         return None
 
     raw_id = get_property(
         properties,
-        "NumeroCamera",
         "IDEcamera",
-        "id",
-        "ID",
-        "OBJECTID",
-        "objectid",
+        "NumeroCamera",
     )
 
-    if raw_id is None:
-        raw_id = feature.get("id")
-
     camera_id = safe_id(raw_id)
+
+    if not camera_id:
+        return None
 
     name = text(
         get_property(
             properties,
-            "titre",
             "DescriptionLocalisationFr",
             "DescriptionLocalisationEn",
+            "titre",
             "nom",
-            "name",
-            "description",
-        )
+        ),
+        "Québec Traffic Camera " + camera_id,
     )
 
-    if not name:
-        name = "Québec Traffic Camera " + camera_id
+    # Exact field name confirmed by Actions #42.
+    raw_url = get_property(
+        properties,
+        "URL_FLUX_DONNEE",
+    )
 
-    image_url = find_camera_url(properties)
+    if not raw_url:
+        raw_url = get_property(
+            properties,
+            "url-image-en-direct",
+            "url_video",
+            "url",
+        )
 
-    if not camera_id or not image_url:
-        return None
+    url = normalize_camera_url(raw_url)
 
-    parsed = urlparse(image_url)
-
-    if (
-        parsed.scheme.lower() != "https"
-        or not parsed.hostname
-        or parsed.username
-        or parsed.password
-        or parsed.hostname.lower() not in ALLOWED_HOSTS
-    ):
+    if not url:
         return None
 
     city = text(
         get_property(
             properties,
+            "NomRegionDiffusion",
             "Municipalite",
             "Municipalité",
-            "municipalite",
             "Ville",
-            "ville",
-            "Route",
-            "route",
+            "NumeroRoute",
         ),
         "Québec",
     )
@@ -230,10 +189,66 @@ def parse_candidate(feature):
         "id": camera_id,
         "name": name,
         "city": city,
-        "url": image_url,
-        "lat": latitude,
-        "lon": longitude,
+        "url": url,
+        "lat": lat,
+        "lon": lon,
     }
+
+
+def inspect_url(item):
+    """Inspect a few official URLs to identify their real response type."""
+
+    try:
+        body, headers, final_url = fetch(
+            item["url"],
+            headers={
+                "Range": "bytes=0-2047",
+                "Accept": (
+                    "application/vnd.apple.mpegurl,"
+                    "video/mp4,image/*,*/*"
+                ),
+            },
+            limit=4096,
+            timeout=20,
+        )
+
+        content_type = text(
+            headers.get("Content-Type")
+        ).lower()
+
+        signature = body[:16].hex()
+
+        host = urlparse(final_url).hostname or ""
+
+        log(
+            "Québec diagnostic: camera={}, host={}, "
+            "content-type={}, signature={}".format(
+                item["id"],
+                host,
+                content_type or "missing",
+                signature or "empty",
+            )
+        )
+
+        if "text/html" in content_type:
+            log(
+                "Québec diagnostic: URL returns HTML, "
+                "not a direct stream"
+            )
+
+        elif "application/json" in content_type:
+            log(
+                "Québec diagnostic: URL returns JSON, "
+                "not a direct stream"
+            )
+
+    except Exception as exc:
+        log(
+            "Québec diagnostic failed for {}: {}".format(
+                item["id"],
+                str(exc)[:180],
+            )
+        )
 
 
 def collect_catalog():
@@ -245,24 +260,17 @@ def collect_catalog():
     )
 
     if not isinstance(payload, dict):
-        raise ValueError(
+        raise RuntimeError(
             "Québec: invalid GeoJSON response"
         )
 
     features = payload.get("features")
 
-    if not isinstance(features, list):
-        raise ValueError(
-            "Québec: GeoJSON features are missing"
-        )
-
-    if not features:
+    if not isinstance(features, list) or not features:
         raise RuntimeError(
-            "Québec: official catalog returned no features"
+            "Québec: missing GeoJSON features"
         )
 
-    # Diagnostic: print actual field names once, without
-    # dumping all camera records or their full URLs.
     first_properties = (
         features[0].get("properties")
         if isinstance(features[0], dict)
@@ -270,8 +278,8 @@ def collect_catalog():
     ) or {}
 
     log(
-        "Québec: catalog property fields: "
-        + ", ".join(str(key) for key in first_properties.keys())
+        "Québec: catalog fields: "
+        + ", ".join(str(key) for key in first_properties)
     )
 
     candidates = []
@@ -284,18 +292,19 @@ def collect_catalog():
         if not camera:
             continue
 
-        camera_id = camera["id"]
-        image_url = camera["url"]
-
-        if camera_id in seen_ids or image_url in seen_urls:
+        if camera["id"] in seen_ids:
             continue
 
-        seen_ids.add(camera_id)
-        seen_urls.add(image_url)
+        if camera["url"] in seen_urls:
+            continue
+
+        seen_ids.add(camera["id"])
+        seen_urls.add(camera["url"])
+
         candidates.append(camera)
 
     log(
-        "Québec: found {} URL candidates from {} features".format(
+        "Québec: {} URL candidates from {} features".format(
             len(candidates),
             len(features),
         )
@@ -303,16 +312,20 @@ def collect_catalog():
 
     if not candidates:
         raise RuntimeError(
-            "Québec: no supported HTTPS camera URLs found; "
-            "check the logged property field names"
+            "Québec: no valid camera URLs found"
         )
+
+    # Inspect only two records to avoid excessive requests.
+    for item in candidates[:2]:
+        inspect_url(item)
 
     return candidates
 
 
 def validate_camera(item):
-    # Empty declared type lets camera_common identify the
-    # actual response as IMAGE, HLS, MJPEG, or MP4.
+    # The diagnostic above identifies the actual response.
+    # The common validator still decides whether the URL
+    # is a supported, working stream.
     return make_camera(
         source=SOURCE,
         camera_id=item["id"],
@@ -338,17 +351,18 @@ def collect_cameras():
         max_workers=MAX_WORKERS,
     )
 
-    if not cameras:
-        raise RuntimeError(
-            "Québec: no camera URLs passed stream validation"
-        )
-
     log(
-        "Québec: validated {} working streams from {} candidates".format(
+        "Québec: validated {} / {} streams".format(
             len(cameras),
             len(candidates),
         )
     )
+
+    if not cameras:
+        raise RuntimeError(
+            "Québec: no URL passed stream validation; "
+            "inspect the diagnostic content-type and signature"
+        )
 
     return cameras
 
@@ -365,8 +379,7 @@ def main():
         )
 
         log(
-            "Québec: publishing completed; "
-            "database contains {} cameras".format(
+            "Québec: completed; database contains {} cameras".format(
                 result["cameraCount"]
             )
         )
