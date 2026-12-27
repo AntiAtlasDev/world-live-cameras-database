@@ -50,6 +50,7 @@ PREFIX = {
     "hong_kong": "hong_kong_",
     "madrid_m30": "es_madrid_m30_",
     "vitoria_gasteiz": "es_vitoria_",
+    "morocco_vision": "ma_vision_",
 }
 
 ATTRIBUTION = {
@@ -69,6 +70,7 @@ ATTRIBUTION = {
     "hong_kong": "Transport Department, Hong Kong SAR Government – DATA.GOV.HK",
     "madrid_m30": "Madrid Calle 30, S.A. / Ayuntamiento de Madrid",
     "vitoria_gasteiz": "Ayuntamiento de Vitoria-Gasteiz",
+    "morocco_vision": "Essaouira Maroc Webcam / Vision-Environnement",
 }
 
 _dns_cache = {}
