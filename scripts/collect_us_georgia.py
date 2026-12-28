@@ -5,7 +5,11 @@ import os
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+ROOT_DIR = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = Path(__file__).resolve().parent
+for path in (str(ROOT_DIR), str(SCRIPTS_DIR)):
+    if path not in sys.path:
+        sys.path.insert(0, path)
 
 from common import fetch_json, log, make_camera, publish_sources, run_parallel, text
 
