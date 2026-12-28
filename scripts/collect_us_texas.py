@@ -1,29 +1,18 @@
+
 #!/usr/bin/env python3
 """Collect Texas DOT / 511 traffic cameras."""
 
-import importlib.util
 import os
-import sys
-from pathlib import Path
 
-SCRIPTS_DIR = Path(__file__).resolve().parent
-ROOT_DIR = SCRIPTS_DIR.parent
-for _p in (str(SCRIPTS_DIR), str(ROOT_DIR)):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+from camera_common import (
+    fetch_json,
+    log,
+    make_camera,
+    publish_sources,
+    run_parallel,
+    text,
+)
 
-try:
-    from common import fetch_json, log, make_camera, publish_sources, run_parallel, text
-except ModuleNotFoundError:
-    _spec = importlib.util.spec_from_file_location("common", SCRIPTS_DIR / "common.py")
-    _common = importlib.util.module_from_spec(_spec)
-    _spec.loader.exec_module(_common)
-    fetch_json = _common.fetch_json
-    log = _common.log
-    make_camera = _common.make_camera
-    publish_sources = _common.publish_sources
-    run_parallel = _common.run_parallel
-    text = _common.text
 
 SOURCE = "us_texas"
 FEED_URL = os.getenv("TX_DOT_CAMERAS_URL", "").strip()
