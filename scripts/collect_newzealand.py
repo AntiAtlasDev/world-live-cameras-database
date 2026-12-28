@@ -1,14 +1,11 @@
 
 #!/usr/bin/env python3
-"""Collect verified New Zealand traffic cameras from NZTA TrafficNZ."""
+"""Collect GeoNet volcano cameras from New Zealand."""
 
-import concurrent.futures
 import logging
-from urllib.parse import urljoin, urlparse
+import re
 
 from camera_common import (
-    PREFIX,
-    ATTRIBUTION,
     fetch_json,
     make_camera,
     publish_sources,
@@ -16,23 +13,87 @@ from camera_common import (
 )
 
 
-SOURCE = "nzta"
-
-# Register this collector with the shared camera utilities.
-PREFIX[SOURCE] = "nzta_"
-ATTRIBUTION[SOURCE] = "NZ Transport Agency Waka Kotahi"
+SOURCE = "nz_geonet"
 
 API_URL = (
-    "https://trafficnz.info/service/traffic/rest/4/cameras/all"
+    "https://images.geonet.org.nz/"
+    "volcano/cameras/all.json"
 )
 
-SOURCE_URL = "https://trafficnz.info/service/"
+IMAGE_BASE = (
+    "https://images.geonet.org.nz/"
+    "volcano/cameras/latest/"
+)
 
-COUNTRY = "New Zealand"
+SOURCE_URL = (
+    "https://www.geonet.org.nz/data/types/camera"
+)
 
-TIMEOUT = 20
-MAX_WORKERS = 10
-MIN_REPLACEMENT_RATIO = 0.50
+PROVIDER = (
+    "GeoNet / Earth Sciences New Zealand "
+    "(CC BY 3.0 NZ)"
+)
+
+IMAGE_INTERVAL = 10
+MAX_WORKERS = 8
+
+# GeoNet's official camera ID list.
+# Names and volcano associations are taken from its camera documentation.
+CAMERAS = {
+    "raoulisland": {
+        "name": "Raoul Island",
+        "city": "Kermadec Islands",
+    },
+    "ngauruhoe": {
+        "name": "Ngauruhoe from West",
+        "city": "Tongariro National Park",
+    },
+    "ruapehunorth": {
+        "name": "Ruapehu from North",
+        "city": "Ruapehu",
+    },
+    "ruapehusouth": {
+        "name": "Ruapehu from South",
+        "city": "Ruapehu",
+    },
+    "ruapehueast": {
+        "name": "Ruapehu from East",
+        "city": "Ruapehu",
+    },
+    "taranaki": {
+        "name": "Taranaki Maunga",
+        "city": "New Plymouth",
+    },
+    "tongariro": {
+        "name": "Tongariro from North",
+        "city": "Tongariro National Park",
+    },
+    "tongarirotemaaricrater": {
+        "name": "Te Maari Crater",
+        "city": "Tongariro National Park",
+    },
+    "ngauruhoetongariro": {
+        "name": "Ngauruhoe and Tongariro from East",
+        "city": "Tongariro National Park",
+    },
+    "tekaha": {
+        "name": "Whakaari from Te Kaha",
+        "city": "Te Kaha",
+    },
+    "whakatane": {
+        "name": "Whakaari from Whakatane",
+        "city": "Whakatane",
+    },
+}
+
+
+# Register this source with the shared camera utilities.
+# This avoids changing any existing source configuration.
+from camera_common import PREFIX, ATTRIBUTION
+
+PREFIX[SOURCE] = "nz_geonet_"
+ATTRIBUTION[SOURCE] = PROVIDER
+
 
 logging.basicConfig(
     level=logging.INFO,
@@ -42,251 +103,207 @@ logging.basicConfig(
 log = logging.getLogger("newzealand")
 
 
-def get_value(item, *keys, default=None):
-    """Return the first non-empty value from possible API field names."""
+def walk(value):
+    """Yield every dictionary nested in a JSON structure."""
 
-    for key in keys:
-        value = item.get(key)
+    if isinstance(value, dict):
+        yield value
 
-        if value is not None and str(value).strip():
-            return value
+        for child in value.values():
+            yield from walk(child)
 
-    return default
+    elif isinstance(value, list):
+        for child in value:
+            yield from walk(child)
 
 
-def extract_camera_list(payload):
+def find_camera_metadata(data, camera_id):
     """
-    Extract cameras from the expected TrafficNZ JSON response.
+    Find a GeoJSON feature containing the official camera ID.
 
-    Accepts the documented integration response shape:
-        response.camera
-
-    Also accepts a direct camera list.
+    The metadata feed is documented as GeoJSON, but its property
+    naming can evolve. Match the known camera ID without assuming
+    one fixed property name.
     """
 
-    if isinstance(payload, list):
-        cameras = payload
+    for item in walk(data):
+        geometry = item.get("geometry")
 
-    elif isinstance(payload, dict):
-        response = payload.get("response", payload)
+        if not isinstance(geometry, dict):
+            continue
 
-        if isinstance(response, dict):
-            cameras = response.get("camera")
+        serialized = str(item).lower()
 
-            if cameras is None:
-                cameras = response.get("cameras")
+        if camera_id.lower() not in serialized:
+            continue
 
-        elif isinstance(response, list):
-            cameras = response
+        return item
 
-        else:
-            cameras = None
-
-    else:
-        cameras = None
-
-    if not isinstance(cameras, list):
-        raise ValueError(
-            "Unexpected NZTA API response: "
-            "camera list was not found"
-        )
-
-    if not cameras:
-        raise RuntimeError(
-            "NZTA returned zero cameras; "
-            "existing database records will be preserved"
-        )
-
-    return [
-        item
-        for item in cameras
-        if isinstance(item, dict)
-    ]
+    return None
 
 
-def fetch_cameras():
-    log("Downloading NZTA TrafficNZ camera directory...")
+def extract_point(feature):
+    """Extract a valid GeoJSON Point as latitude and longitude."""
 
-    payload = fetch_json(
-        API_URL,
-        headers={
-            "Accept": "application/json",
-            "Cache-Control": "no-cache",
-        },
-        timeout=TIMEOUT,
-    )
+    geometry = feature.get("geometry") or {}
 
-    cameras = extract_camera_list(payload)
-
-    log(
-        f"Downloaded {len(cameras)} NZTA camera records"
-    )
-
-    return cameras
-
-
-def normalize_candidate(item):
-    camera_id = get_value(
-        item,
-        "id",
-        "cameraId",
-        "camera_id",
-    )
-
-    name = get_value(
-        item,
-        "name",
-        "description",
-        "title",
-        default="New Zealand Traffic Camera",
-    )
-
-    latitude = get_value(
-        item,
-        "latitude",
-        "lat",
-    )
-
-    longitude = get_value(
-        item,
-        "longitude",
-        "lon",
-        "lng",
-    )
-
-    image_url = get_value(
-        item,
-        "imageUrl",
-        "imageURL",
-        "image_url",
-    )
-
-    city = get_value(
-        item,
-        "city",
-        "region",
-        "area",
-        "location",
-        default="New Zealand",
-    )
-
-    if camera_id is None:
+    if not isinstance(geometry, dict):
         return None
 
-    if latitude is None or longitude is None:
+    if geometry.get("type") != "Point":
         return None
 
-    if not image_url:
-        return None
-
-    image_url = urljoin(
-        "https://trafficnz.info/",
-        str(image_url).strip(),
-    )
-
-    parsed = urlparse(image_url)
+    coordinates = geometry.get("coordinates")
 
     if (
-        parsed.scheme.lower() != "https"
-        or not parsed.hostname
+        not isinstance(coordinates, (list, tuple))
+        or len(coordinates) < 2
     ):
         return None
 
-    return {
-        "camera_id": str(camera_id).strip(),
-        "name": str(name).strip(),
-        "city": str(city).strip(),
-        "latitude": latitude,
-        "longitude": longitude,
-        "image_url": image_url,
-    }
+    try:
+        longitude = float(coordinates[0])
+        latitude = float(coordinates[1])
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+    if not (
+        -90 <= latitude <= 90
+        and -180 <= longitude <= 180
+    ):
+        return None
+
+    return latitude, longitude
+
+
+def collect_candidates():
+    log.info("Downloading official GeoNet camera metadata")
+
+    data = fetch_json(API_URL)
+
+    if not isinstance(data, (dict, list)):
+        raise ValueError(
+            "Unexpected GeoNet metadata response"
+        )
+
+    candidates = []
+
+    for camera_id, details in CAMERAS.items():
+        feature = find_camera_metadata(
+            data,
+            camera_id,
+        )
+
+        if not feature:
+            log.warning(
+                "%s: camera metadata not found",
+                camera_id,
+            )
+            continue
+
+        point = extract_point(feature)
+
+        if not point:
+            log.warning(
+                "%s: valid GeoJSON Point not found",
+                camera_id,
+            )
+            continue
+
+        latitude, longitude = point
+
+        candidates.append({
+            "id": camera_id,
+            "name": details["name"],
+            "city": details["city"],
+            "latitude": latitude,
+            "longitude": longitude,
+            "url": IMAGE_BASE + camera_id + ".jpg",
+        })
+
+    return candidates
 
 
 def validate_camera(candidate):
-    try:
-        normalized = normalize_candidate(candidate)
+    """Verify the latest image before creating a database record."""
 
-        if normalized is None:
-            return None
-
-        camera = make_camera(
-            source=SOURCE,
-            camera_id=normalized["camera_id"],
-            name=normalized["name"],
-            country=COUNTRY,
-            city=normalized["city"],
-            category="Traffic",
-            url=normalized["image_url"],
-            lat=normalized["latitude"],
-            lon=normalized["longitude"],
-            source_url=SOURCE_URL,
-            declared="IMAGE",
-            interval=5,
-        )
-
-        if camera is None:
-            return None
-
-        return camera
-
-    except Exception as exc:
-        log.warning(
-            "Camera validation failed: %s",
-            str(exc)[:180],
-        )
-
-        return None
+    return make_camera(
+        source=SOURCE,
+        camera_id=candidate["id"],
+        name=candidate["name"],
+        country="New Zealand",
+        city=candidate["city"],
+        category="Volcano",
+        url=candidate["url"],
+        lat=candidate["latitude"],
+        lon=candidate["longitude"],
+        source_url=SOURCE_URL,
+        declared="IMAGE",
+        interval=IMAGE_INTERVAL,
+    )
 
 
 def main():
-    log("Starting New Zealand camera collection")
+    log.info("Starting New Zealand / GeoNet collection")
 
-    candidates = fetch_cameras()
+    candidates = collect_candidates()
 
-    log(
-        f"Validating {len(candidates)} NZTA image URLs..."
+    log.info(
+        "Official camera candidates with coordinates: %d",
+        len(candidates),
     )
 
-    cameras = run_parallel(
+    if not candidates:
+        raise RuntimeError(
+            "No valid GeoNet camera metadata found; "
+            "existing records preserved"
+        )
+
+    verified = run_parallel(
         candidates,
         validate_camera,
         max_workers=MAX_WORKERS,
     )
 
-    log(
-        "Verified NZTA camera images: "
-        f"{len(cameras)} / {len(candidates)}"
+    log.info(
+        "Verified GeoNet camera images: %d / %d",
+        len(verified),
+        len(candidates),
     )
 
-    if not cameras:
+    if not verified:
         raise RuntimeError(
-            "No verified New Zealand cameras. "
-            "Existing database records were preserved."
+            "No GeoNet camera images passed validation; "
+            "database unchanged"
         )
 
-    unique = {}
+    result = publish_sources({
+        SOURCE: verified,
+    })
 
-    for camera in cameras:
-        unique[camera["id"]] = camera
-
-    cameras = list(unique.values())
-
-    log(
-        f"Unique verified New Zealand cameras: {len(cameras)}"
+    log.info(
+        "New Zealand update complete: %d verified cameras",
+        len(verified),
     )
 
-    result = publish_sources(
-        {
-            SOURCE: cameras,
-        },
-        replacement_ratios={
-            SOURCE: MIN_REPLACEMENT_RATIO,
-        },
+    log.info(
+        "Database camera count: %d",
+        result["cameraCount"],
     )
 
-    log(f"New Zealand update result: {result}")
-    log("New Zealand collection complete")
+    log.info(
+        "Updated sources: %s",
+        ", ".join(result["updatedSources"])
+        or "none",
+    )
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        log.exception(
+            "New Zealand collection failed; "
+            "previous records were preserved"
+        )
+        raise
