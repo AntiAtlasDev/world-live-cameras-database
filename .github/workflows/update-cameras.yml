@@ -210,6 +210,12 @@ jobs:
         run: |
           python scripts/collect_sweden.py
 
+      - name: Collect New Zealand cameras
+        id: collect-newzealand
+        continue-on-error: true
+        run: |
+          python scripts/collect_newzealand.py
+
       - name: Validate camera database
         id: validate-database
         run: |
@@ -326,7 +332,8 @@ jobs:
             steps.collect-morocco.outcome == 'failure' ||
             steps.collect-portugal.outcome == 'failure' ||
             steps.collect-luxembourg.outcome == 'failure' ||
-            steps.collect-sweden.outcome == 'failure'
+            steps.collect-sweden.outcome == 'failure' ||
+            steps.collect-newzealand.outcome == 'failure'
           )
         run: |
           echo "WARNING: One or more workflow steps failed."
@@ -449,6 +456,10 @@ jobs:
 
           if [ "${{ steps.collect-sweden.outcome }}" = "failure" ]; then
             echo "Sweden camera collection failed."
+          fi
+
+          if [ "${{ steps.collect-newzealand.outcome }}" = "failure" ]; then
+            echo "New Zealand GeoNet camera collection failed."
           fi
 
           exit 1
