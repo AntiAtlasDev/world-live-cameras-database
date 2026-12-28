@@ -59,6 +59,7 @@ PREFIX = {
     "morocco_vision": "ma_vision_",
     "czech_medipo": "cz_medipo_",
     "portugal_viaverde": "pt_viaverde_",
+    "luxembourg_cita": "lu_cita_",
 }
 
 ATTRIBUTION = {
@@ -81,6 +82,7 @@ ATTRIBUTION = {
     "morocco_vision": "Essaouira Maroc Webcam / Vision-Environnement",
     "czech_medipo": "MEDIPO-SI, s.r.o. / SÚS Jihomoravského kraje",
     "portugal_viaverde": "Via Verde Portugal",
+    "luxembourg_cita": "CITA, Administration des ponts et chaussées (Luxembourg)",
 }
 
 _dns_cache = {}
