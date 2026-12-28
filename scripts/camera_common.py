@@ -90,7 +90,7 @@ ATTRIBUTION = {
     "luxembourg_cita": "CITA, Administration des ponts et chaussées (Luxembourg)",
     "sweden_trafikverket": "Trafikverket – Sweden",
     "nz_geonet": "GeoNet / Earth Sciences New Zealand (CC BY 3.0 NZ)",
-    "us_texas": "Texas Department of Transportation (TxDOT)",
+    "us_texas": "City of Austin Transportation and Public Works",
     "us_georgia": "Georgia DOT / 511 Georgia",
     "us_pennsylvania": "PennDOT / 511PA",
     "us_washington": "Washington State Department of Transportation (WSDOT)",
