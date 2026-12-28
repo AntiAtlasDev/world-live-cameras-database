@@ -1,3 +1,4 @@
+
 name: Update camera database
 
 on:
@@ -251,6 +252,12 @@ jobs:
         run: |
           python scripts/collect_us_maryland.py
 
+      - name: Collect US Oregon cameras
+        id: collect-us-oregon
+        continue-on-error: true
+        run: |
+          python scripts/collect_us_oregon.py
+
       - name: Validate camera database
         id: validate-database
         run: |
@@ -373,7 +380,8 @@ jobs:
             steps.collect-us-georgia.outcome == 'failure' ||
             steps.collect-us-pennsylvania.outcome == 'failure' ||
             steps.collect-us-washington.outcome == 'failure' ||
-            steps.collect-us-maryland.outcome == 'failure'
+            steps.collect-us-maryland.outcome == 'failure' ||
+            steps.collect-us-oregon.outcome == 'failure'
           )
         run: |
           echo "WARNING: One or more workflow steps failed."
@@ -520,6 +528,10 @@ jobs:
 
           if [ "${{ steps.collect-us-maryland.outcome }}" = "failure" ]; then
             echo "US Maryland camera collection failed."
+          fi
+
+          if [ "${{ steps.collect-us-oregon.outcome }}" = "failure" ]; then
+            echo "US Oregon camera collection failed."
           fi
 
           exit 1
