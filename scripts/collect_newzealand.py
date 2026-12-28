@@ -1,13 +1,13 @@
-
 #!/usr/bin/env python3
 """Collect official GeoNet volcano camera images in New Zealand.
 
-Camera image URLs and camera IDs are documented by GeoNet.
-Coordinates are accepted only when supplied as GeoJSON Point features
-in the official public metadata feed. No coordinates are fabricated.
+Uses camera IDs, image paths and coordinates published by GeoNet.
 
-If the metadata does not expose usable coordinates, collection fails
-without replacing existing database records.
+GeoNet's supplied camera metadata uses coordinates in the order:
+[latitude, longitude], despite declaring GeoJSON Point geometry.
+
+No coordinates are fabricated.
+Existing database records are preserved if validation fails.
 """
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -28,9 +28,9 @@ API_URL = (
     "volcano/cameras/all.json"
 )
 
-IMAGE_BASE = (
+IMAGE_ROOT = (
     "https://images.geonet.org.nz/"
-    "volcano/cameras/latest/"
+    "volcano/cameras/"
 )
 
 SOURCE_URL = (
@@ -46,8 +46,7 @@ MAX_WORKERS = 8
 
 MIN_REPLACEMENT_RATIO = 0.50
 
-# Official GeoNet camera IDs.
-# These IDs are documented on the GeoNet Volcano Cameras page.
+# Official GeoNet camera IDs and display names.
 CAMERAS = [
     {
         "id": "raoulisland",
@@ -107,65 +106,30 @@ CAMERAS = [
 ]
 
 
+CAMERA_INDEX = {
+    camera["id"]: camera
+    for camera in CAMERAS
+}
+
+
 def is_new_zealand_point(latitude, longitude):
-    """Check that coordinates are valid and within New Zealand bounds."""
+    """Validate New Zealand and Kermadec Islands coordinates."""
 
     if latitude is None or longitude is None:
         return False
 
-    return (
-        -47.5 <= latitude <= -33.0
-        and 165.0 <= longitude <= 180.0
-    )
+    if not (-47.5 <= latitude <= -29.0):
+        return False
 
+    # Main New Zealand islands.
+    if 165.0 <= longitude <= 180.0:
+        return True
 
-def collect_strings(value, output):
-    """Collect scalar string values from a metadata object."""
+    # Kermadec Islands, including Raoul Island.
+    if -180.0 <= longitude <= -176.0:
+        return True
 
-    if isinstance(value, dict):
-        for child in value.values():
-            collect_strings(child, output)
-
-    elif isinstance(value, list):
-        for child in value:
-            collect_strings(child, output)
-
-    elif isinstance(value, str):
-        output.add(value.strip().lower())
-
-
-def extract_point(feature):
-    """Read a standard GeoJSON Point as longitude, latitude."""
-
-    if not isinstance(feature, dict):
-        return None
-
-    geometry = feature.get("geometry")
-
-    if not isinstance(geometry, dict):
-        return None
-
-    if geometry.get("type") != "Point":
-        return None
-
-    coordinates = geometry.get("coordinates")
-
-    if (
-        not isinstance(coordinates, (list, tuple))
-        or len(coordinates) < 2
-    ):
-        return None
-
-    try:
-        longitude = float(coordinates[0])
-        latitude = float(coordinates[1])
-    except (TypeError, ValueError, OverflowError):
-        return None
-
-    if not is_new_zealand_point(latitude, longitude):
-        return None
-
-    return latitude, longitude
+    return False
 
 
 def walk_geojson(value, output):
@@ -190,7 +154,6 @@ def walk_geojson(value, output):
         for feature in features:
             walk_geojson(feature, output)
 
-    # Some feeds wrap FeatureCollections inside another object.
     for key, child in value.items():
         if key == "features":
             continue
@@ -199,8 +162,84 @@ def walk_geojson(value, output):
             walk_geojson(child, output)
 
 
-def build_coordinate_index(payload):
-    """Index official GeoJSON camera features by their published IDs."""
+def extract_geonet_point(feature):
+    """Extract coordinates using GeoNet's published axis order."""
+
+    if not isinstance(feature, dict):
+        return None
+
+    geometry = feature.get("geometry")
+
+    if not isinstance(geometry, dict):
+        return None
+
+    if geometry.get("type") != "Point":
+        return None
+
+    coordinates = geometry.get("coordinates")
+
+    if (
+        not isinstance(coordinates, (list, tuple))
+        or len(coordinates) < 2
+    ):
+        return None
+
+    try:
+        # GeoNet metadata supplied in this feed:
+        # [latitude, longitude]
+        latitude = float(coordinates[0])
+        longitude = float(coordinates[1])
+
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+    if not is_new_zealand_point(latitude, longitude):
+        return None
+
+    return latitude, longitude
+
+
+def validate_image_path(camera_id, properties):
+    """Validate the official large-image path published by GeoNet."""
+
+    if not isinstance(properties, dict):
+        raise ValueError("Missing camera properties")
+
+    image_path = properties.get("latest-image-large")
+
+    if not isinstance(image_path, str):
+        raise ValueError("Missing latest-image-large")
+
+    image_path = image_path.strip()
+
+    expected_path = "latest/" + camera_id + ".jpg"
+
+    if image_path != expected_path:
+        raise ValueError(
+            "Unexpected GeoNet image path for "
+            + camera_id
+        )
+
+    url = IMAGE_ROOT + image_path
+
+    parsed = urlparse(url)
+
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname != "images.geonet.org.nz"
+        or parsed.path != (
+            "/volcano/cameras/" + expected_path
+        )
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("Rejected unexpected image URL")
+
+    return url
+
+
+def build_camera_index(payload):
+    """Index official GeoNet features by their published feature IDs."""
 
     features = []
     walk_geojson(payload, features)
@@ -210,58 +249,69 @@ def build_coordinate_index(payload):
             "GeoNet metadata contains no GeoJSON Features"
         )
 
-    coordinate_index = {}
+    camera_index = {}
 
     for feature in features:
-        properties = feature.get("properties")
-
-        if not isinstance(properties, dict):
+        if not isinstance(feature, dict):
             continue
 
-        point = extract_point(feature)
+        # GeoNet publishes the camera ID directly in feature.id.
+        camera_id = feature.get("id")
+
+        if not isinstance(camera_id, str):
+            continue
+
+        camera_id = camera_id.strip().lower()
+
+        if camera_id not in CAMERA_INDEX:
+            continue
+
+        point = extract_geonet_point(feature)
 
         if not point:
+            log(
+                "Invalid or unsupported coordinates: "
+                + camera_id
+            )
             continue
 
-        identifiers = set()
-        collect_strings(properties, identifiers)
+        properties = feature.get("properties")
 
-        for camera in CAMERAS:
-            camera_id = camera["id"].lower()
+        try:
+            image_url = validate_image_path(
+                camera_id,
+                properties,
+            )
 
-            if camera_id in identifiers:
-                coordinate_index[camera_id] = point
+        except Exception as exc:
+            log(
+                "Invalid image metadata "
+                + camera_id
+                + ": "
+                + str(exc)[:150]
+            )
+            continue
+
+        latitude, longitude = point
+
+        camera_index[camera_id] = {
+            "id": camera_id,
+            "name": CAMERA_INDEX[camera_id]["name"],
+            "area": CAMERA_INDEX[camera_id]["area"],
+            "latitude": latitude,
+            "longitude": longitude,
+            "url": image_url,
+        }
 
     log(
         "GeoNet metadata: "
-        f"{len(features)} GeoJSON features; "
-        f"{len(coordinate_index)} camera IDs with valid points"
+        + str(len(features))
+        + " GeoJSON features; "
+        + str(len(camera_index))
+        + " recognized cameras with valid coordinates"
     )
 
-    return coordinate_index
-
-
-def validate_image_url(camera_id):
-    """Build a URL using only the documented official image endpoint."""
-
-    url = IMAGE_BASE + camera_id + ".jpg"
-
-    parsed = urlparse(url)
-
-    if (
-        parsed.scheme != "https"
-        or parsed.hostname != "images.geonet.org.nz"
-        or parsed.path != (
-            "/volcano/cameras/latest/"
-            + camera_id
-            + ".jpg"
-        )
-    ):
-        raise ValueError(
-            "Rejected unexpected GeoNet image URL"
-        )
-
-    return url
+    return camera_index
 
 
 def fetch_catalog():
@@ -274,48 +324,38 @@ def fetch_catalog():
             "GeoNet returned an unexpected metadata format"
         )
 
-    coordinate_index = build_coordinate_index(payload)
+    camera_index = build_camera_index(payload)
 
     candidates = []
-
-    missing_coordinates = []
+    missing = []
 
     for camera in CAMERAS:
-        camera_id = camera["id"].lower()
+        camera_id = camera["id"]
 
-        point = coordinate_index.get(camera_id)
+        item = camera_index.get(camera_id)
 
-        if not point:
-            missing_coordinates.append(camera_id)
+        if item is None:
+            missing.append(camera_id)
             continue
 
-        latitude, longitude = point
+        candidates.append(item)
 
-        candidates.append({
-            "id": camera_id,
-            "name": camera["name"],
-            "area": camera["area"],
-            "latitude": latitude,
-            "longitude": longitude,
-            "url": validate_image_url(camera_id),
-        })
-
-    if missing_coordinates:
+    if missing:
         log(
-            "GeoNet cameras without published usable Point "
-            "coordinates: "
-            + ", ".join(missing_coordinates)
+            "GeoNet cameras missing from usable metadata: "
+            + ", ".join(missing)
         )
 
     log(
-        f"New Zealand: {len(candidates)} "
-        "camera candidates have published coordinates"
+        "New Zealand: "
+        + str(len(candidates))
+        + " camera candidates with published coordinates"
     )
 
     if not candidates:
         raise RuntimeError(
             "GeoNet metadata did not provide usable camera "
-            "Point coordinates. No coordinates were fabricated."
+            "features. Existing records are preserved."
         )
 
     return candidates
@@ -363,6 +403,7 @@ def validate_all(candidates):
                         "Verified GeoNet image: "
                         + item["id"]
                     )
+
                 else:
                     log(
                         "Image validation failed: "
@@ -392,7 +433,10 @@ def main():
 
     log(
         "New Zealand: verified "
-        f"{len(verified)} / {len(candidates)} images"
+        + str(len(verified))
+        + " / "
+        + str(len(candidates))
+        + " images"
     )
 
     if not verified:
@@ -410,8 +454,10 @@ def main():
 
     log(
         "New Zealand collection completed. "
-        f"Database camera count: {result['cameraCount']}; "
-        f"updated sources: {result['updatedSources']}"
+        + "Database camera count: "
+        + str(result["cameraCount"])
+        + "; updated sources: "
+        + str(result["updatedSources"])
     )
 
 
