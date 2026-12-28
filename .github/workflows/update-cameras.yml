@@ -241,6 +241,15 @@ jobs:
         run: |
           python scripts/collect_us_pennsylvania.py
 
+      - name: Collect US Washington cameras
+        id: collect-us-washington
+        continue-on-error: true
+        env:
+          WA_DOT_CAMERAS_URL: ${{ secrets.WA_DOT_CAMERAS_URL }}
+          WA_DOT_API_KEY: ${{ secrets.WA_DOT_API_KEY }}
+        run: |
+          python scripts/collect_us_washington.py
+
       - name: Validate camera database
         id: validate-database
         run: |
@@ -361,7 +370,8 @@ jobs:
             steps.collect-newzealand.outcome == 'failure' ||
             steps.collect-us-texas.outcome == 'failure' ||
             steps.collect-us-georgia.outcome == 'failure' ||
-            steps.collect-us-pennsylvania.outcome == 'failure'
+            steps.collect-us-pennsylvania.outcome == 'failure' ||
+            steps.collect-us-washington.outcome == 'failure'
           )
         run: |
           echo "WARNING: One or more workflow steps failed."
@@ -500,6 +510,10 @@ jobs:
 
           if [ "${{ steps.collect-us-pennsylvania.outcome }}" = "failure" ]; then
             echo "US Pennsylvania camera collection failed."
+          fi
+
+          if [ "${{ steps.collect-us-washington.outcome }}" = "failure" ]; then
+            echo "US Washington camera collection failed."
           fi
 
           exit 1
