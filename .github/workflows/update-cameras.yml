@@ -1,5 +1,4 @@
-
-name: Update camera database
+Name: Update camera database
 
 on:
   schedule:
@@ -216,6 +215,32 @@ jobs:
         run: |
           python scripts/collect_newzealand.py
 
+      - name: Collect US Texas cameras
+        id: collect-us-texas
+        continue-on-error: true
+        env:
+          TX_DOT_CAMERAS_URL: ${{ secrets.TX_DOT_CAMERAS_URL }}
+        run: |
+          python scripts/collect_us_texas.py
+
+      - name: Collect US Georgia cameras
+        id: collect-us-georgia
+        continue-on-error: true
+        env:
+          GA_511_CAMERAS_URL: ${{ secrets.GA_511_CAMERAS_URL }}
+          GA_511_API_KEY: ${{ secrets.GA_511_API_KEY }}
+        run: |
+          python scripts/collect_us_georgia.py
+
+      - name: Collect US Pennsylvania cameras
+        id: collect-us-pennsylvania
+        continue-on-error: true
+        env:
+          PA_511_CAMERAS_URL: ${{ secrets.PA_511_CAMERAS_URL }}
+          PA_511_API_KEY: ${{ secrets.PA_511_API_KEY }}
+        run: |
+          python scripts/collect_us_pennsylvania.py
+
       - name: Validate camera database
         id: validate-database
         run: |
@@ -333,7 +358,10 @@ jobs:
             steps.collect-portugal.outcome == 'failure' ||
             steps.collect-luxembourg.outcome == 'failure' ||
             steps.collect-sweden.outcome == 'failure' ||
-            steps.collect-newzealand.outcome == 'failure'
+            steps.collect-newzealand.outcome == 'failure' ||
+            steps.collect-us-texas.outcome == 'failure' ||
+            steps.collect-us-georgia.outcome == 'failure' ||
+            steps.collect-us-pennsylvania.outcome == 'failure'
           )
         run: |
           echo "WARNING: One or more workflow steps failed."
@@ -460,6 +488,18 @@ jobs:
 
           if [ "${{ steps.collect-newzealand.outcome }}" = "failure" ]; then
             echo "New Zealand GeoNet camera collection failed."
+          fi
+
+          if [ "${{ steps.collect-us-texas.outcome }}" = "failure" ]; then
+            echo "US Texas camera collection failed."
+          fi
+
+          if [ "${{ steps.collect-us-georgia.outcome }}" = "failure" ]; then
+            echo "US Georgia camera collection failed."
+          fi
+
+          if [ "${{ steps.collect-us-pennsylvania.outcome }}" = "failure" ]; then
+            echo "US Pennsylvania camera collection failed."
           fi
 
           exit 1
