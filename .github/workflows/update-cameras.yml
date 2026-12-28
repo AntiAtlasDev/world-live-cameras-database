@@ -1,4 +1,4 @@
-Name: Update camera database
+name: Update camera database
 
 on:
   schedule:
