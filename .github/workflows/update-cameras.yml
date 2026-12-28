@@ -202,6 +202,14 @@ jobs:
         run: |
           python scripts/collect_luxembourg.py
 
+      - name: Collect Sweden cameras
+        id: collect-sweden
+        continue-on-error: true
+        env:
+          TRAFIKVERKET_API_KEY: ${{ secrets.TRAFIKVERKET_API_KEY }}
+        run: |
+          python scripts/collect_sweden.py
+
       - name: Validate camera database
         id: validate-database
         run: |
@@ -317,7 +325,8 @@ jobs:
             steps.collect-czech.outcome == 'failure' ||
             steps.collect-morocco.outcome == 'failure' ||
             steps.collect-portugal.outcome == 'failure' ||
-            steps.collect-luxembourg.outcome == 'failure'
+            steps.collect-luxembourg.outcome == 'failure' ||
+            steps.collect-sweden.outcome == 'failure'
           )
         run: |
           echo "WARNING: One or more workflow steps failed."
@@ -436,6 +445,10 @@ jobs:
 
           if [ "${{ steps.collect-luxembourg.outcome }}" = "failure" ]; then
             echo "Luxembourg camera collection failed."
+          fi
+
+          if [ "${{ steps.collect-sweden.outcome }}" = "failure" ]; then
+            echo "Sweden camera collection failed."
           fi
 
           exit 1
