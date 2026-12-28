@@ -67,6 +67,7 @@ PREFIX = {
     "us_washington": "us_wa_",
     "us_maryland": "us_md_",
     "us_oregon": "us_or_",
+    "us_iowa": "us_ia_",
 }
 
 ATTRIBUTION = {
@@ -98,6 +99,7 @@ ATTRIBUTION = {
     "us_washington": "Washington State Department of Transportation (WSDOT)",
     "us_maryland": "Maryland CHART / MD iMAP",
     "us_oregon": "Oregon Department of Transportation (ODOT)",
+    "us_iowa": "Iowa Department of Transportation (CC BY 4.0)",
 }
 
 _dns_cache = {}
