@@ -60,6 +60,7 @@ PREFIX = {
     "czech_medipo": "cz_medipo_",
     "portugal_viaverde": "pt_viaverde_",
     "luxembourg_cita": "lu_cita_",
+    "sweden_trafikverket": "se_trafikverket_",
 }
 
 ATTRIBUTION = {
@@ -83,6 +84,7 @@ ATTRIBUTION = {
     "czech_medipo": "MEDIPO-SI, s.r.o. / SÚS Jihomoravského kraje",
     "portugal_viaverde": "Via Verde Portugal",
     "luxembourg_cita": "CITA, Administration des ponts et chaussées (Luxembourg)",
+    "sweden_trafikverket": "Trafikverket – Sweden",
 }
 
 _dns_cache = {}
