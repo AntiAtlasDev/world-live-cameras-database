@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 """Shared utilities for World Live Cameras collectors."""
 
@@ -62,6 +61,9 @@ PREFIX = {
     "luxembourg_cita": "lu_cita_",
     "sweden_trafikverket": "se_trafikverket_",
     "nz_geonet": "nz_geonet_",
+    "us_texas": "us_tx_",
+    "us_georgia": "us_ga_",
+    "us_pennsylvania": "us_pa_",
 }
 
 ATTRIBUTION = {
@@ -87,6 +89,9 @@ ATTRIBUTION = {
     "luxembourg_cita": "CITA, Administration des ponts et chaussées (Luxembourg)",
     "sweden_trafikverket": "Trafikverket – Sweden",
     "nz_geonet": "GeoNet / Earth Sciences New Zealand (CC BY 3.0 NZ)",
+    "us_texas": "Texas Department of Transportation (TxDOT)",
+    "us_georgia": "Georgia DOT / 511 Georgia",
+    "us_pennsylvania": "PennDOT / 511PA",
 }
 
 _dns_cache = {}
