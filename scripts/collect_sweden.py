@@ -43,18 +43,21 @@ RETRY_DELAY = 5
 
 MIN_REPLACEMENT_RATIO = 0.50
 
-# Trafikverket Camera object fields.
+
+# Trafikverket Camera schema version 1.
+# Both filters are grouped explicitly with AND.
 QUERY_XML = """<?xml version="1.0" encoding="UTF-8"?>
 <REQUEST>
     <LOGIN authenticationkey="{api_key}" />
     <QUERY
         objecttype="Camera"
-        schemaversion="1.1"
-        namespace="road.infrastructure"
+        schemaversion="1"
         limit="5000">
         <FILTER>
-            <EQ name="Active" value="true" />
-            <EQ name="Deleted" value="false" />
+            <AND>
+                <EQ name="Active" value="true" />
+                <EQ name="Deleted" value="false" />
+            </AND>
         </FILTER>
         <INCLUDE>Id</INCLUDE>
         <INCLUDE>Name</INCLUDE>
@@ -158,8 +161,8 @@ def request_catalog():
         API_URL,
         data=xml.encode("utf-8"),
         headers={
-            "User-Agent": "WorldLiveCamerasDatabase/1.3",
-            "Content-Type": "application/xml; charset=utf-8",
+            "User-Agent": "WorldLiveCamerasDatabase/1.4",
+            "Content-Type": "text/xml; charset=utf-8",
             "Accept": "application/json",
         },
         method="POST",
@@ -209,7 +212,7 @@ def request_catalog():
             if result.get("ERROR"):
                 raise RuntimeError(
                     "Trafikverket API error: {}".format(
-                        str(result["ERROR"])[:300]
+                        str(result["ERROR"])[:1000]
                     )
                 )
 
@@ -218,10 +221,36 @@ def request_catalog():
         except HTTPError as exc:
             last_error = exc
 
-            log.warning(
+            error_body = ""
+
+            try:
+                error_body = exc.read(4096).decode(
+                    "utf-8",
+                    errors="replace",
+                ).strip()
+            except Exception:
+                pass
+
+            log.error(
                 "Trafikverket HTTP error: %s",
                 str(exc)[:200],
             )
+
+            if error_body:
+                log.error(
+                    "Trafikverket error response: %s",
+                    error_body[:3000],
+                )
+
+            # HTTP 400 is normally a malformed query or invalid field.
+            # Retrying the same request will not fix that problem.
+            if exc.code == 400:
+                raise RuntimeError(
+                    "Trafikverket rejected the camera query "
+                    "with HTTP 400. Response: {}".format(
+                        error_body[:2000] or "No response body"
+                    )
+                ) from exc
 
         except (
             URLError,
@@ -234,7 +263,7 @@ def request_catalog():
 
             log.warning(
                 "Trafikverket request failed: %s",
-                str(exc)[:200],
+                str(exc)[:500],
             )
 
         if attempt < MAX_ATTEMPTS:
@@ -250,7 +279,7 @@ def request_catalog():
     raise RuntimeError(
         "Trafikverket API unavailable after {} attempts: {}".format(
             MAX_ATTEMPTS,
-            str(last_error)[:250],
+            str(last_error)[:500],
         )
     )
 
