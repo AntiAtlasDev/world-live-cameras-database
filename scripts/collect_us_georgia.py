@@ -1,22 +1,34 @@
 #!/usr/bin/env python3
-"""Collect Pennsylvania 511 / PennDOT traffic cameras."""
+"""Collect Georgia 511 / GDOT traffic cameras."""
 
+import importlib.util
 import os
 import sys
 from pathlib import Path
 
-ROOT_DIR = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = Path(__file__).resolve().parent
-for path in (str(ROOT_DIR), str(SCRIPTS_DIR)):
-    if path not in sys.path:
-        sys.path.insert(0, path)
+ROOT_DIR = SCRIPTS_DIR.parent
+for _p in (str(SCRIPTS_DIR), str(ROOT_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-from common import fetch_json, log, make_camera, publish_sources, run_parallel, text
+try:
+    from common import fetch_json, log, make_camera, publish_sources, run_parallel, text
+except ModuleNotFoundError:
+    _spec = importlib.util.spec_from_file_location("common", SCRIPTS_DIR / "common.py")
+    _common = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_common)
+    fetch_json = _common.fetch_json
+    log = _common.log
+    make_camera = _common.make_camera
+    publish_sources = _common.publish_sources
+    run_parallel = _common.run_parallel
+    text = _common.text
 
-SOURCE = "us_pennsylvania"
-FEED_URL = os.getenv("PA_511_CAMERAS_URL", "").strip()
-API_KEY = os.getenv("PA_511_API_KEY", "").strip()
-SOURCE_URL = "https://www.511pa.com/"
+SOURCE = "us_georgia"
+FEED_URL = os.getenv("GA_511_CAMERAS_URL", "").strip()
+API_KEY = os.getenv("GA_511_API_KEY", "").strip()
+SOURCE_URL = "https://511ga.org/"
 MIN_REPLACEMENT_RATIO = 0.50
 
 
@@ -28,9 +40,9 @@ def parse_item(item):
     if not cam_id:
         return None
 
-    name = text(item.get("name") or item.get("Name") or item.get("corridor"), f"Pennsylvania Camera {cam_id}")
-    city = text(item.get("city") or item.get("county"), "Pennsylvania")
-    url = text(item.get("url") or item.get("snapshotUrl") or item.get("streamUrl"))
+    name = text(item.get("name") or item.get("Name") or item.get("roadway"), f"Georgia Camera {cam_id}")
+    city = text(item.get("city") or item.get("county"), "Georgia")
+    url = text(item.get("url") or item.get("imageUrl") or item.get("videoUrl"))
     lat = item.get("latitude") if "latitude" in item else item.get("lat")
     lon = item.get("longitude") if "longitude" in item else item.get("lon")
 
@@ -54,12 +66,12 @@ def parse_item(item):
 
 def main():
     if not FEED_URL:
-        log(f"[{SOURCE}] PA_511_CAMERAS_URL is not set; skipping.")
+        log(f"[{SOURCE}] GA_511_CAMERAS_URL is not set; skipping.")
         return
 
-    headers = {"Authorization": f"Bearer {API_KEY}"} if API_KEY else None
+    headers = {"Ocp-Apim-Subscription-Key": API_KEY} if API_KEY else None
     payload = fetch_json(FEED_URL, headers=headers)
-    items = payload if isinstance(payload, list) else payload.get("cameras", [])
+    items = payload if isinstance(payload, list) else payload.get("items", [])
     cameras = run_parallel(items, parse_item, max_workers=16)
 
     publish_sources(
