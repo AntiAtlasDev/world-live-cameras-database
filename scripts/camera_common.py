@@ -64,6 +64,7 @@ PREFIX = {
     "us_texas": "us_tx_",
     "us_georgia": "us_ga_",
     "us_pennsylvania": "us_pa_",
+    "us_washington": "us_wa_",
 }
 
 ATTRIBUTION = {
@@ -92,6 +93,7 @@ ATTRIBUTION = {
     "us_texas": "Texas Department of Transportation (TxDOT)",
     "us_georgia": "Georgia DOT / 511 Georgia",
     "us_pennsylvania": "PennDOT / 511PA",
+    "us_washington": "Washington State Department of Transportation (WSDOT)",
 }
 
 _dns_cache = {}
