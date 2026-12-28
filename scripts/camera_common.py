@@ -61,6 +61,7 @@ PREFIX = {
     "portugal_viaverde": "pt_viaverde_",
     "luxembourg_cita": "lu_cita_",
     "sweden_trafikverket": "se_trafikverket_",
+    "nz_geonet": "nz_geonet_",
 }
 
 ATTRIBUTION = {
@@ -85,6 +86,7 @@ ATTRIBUTION = {
     "portugal_viaverde": "Via Verde Portugal",
     "luxembourg_cita": "CITA, Administration des ponts et chaussées (Luxembourg)",
     "sweden_trafikverket": "Trafikverket – Sweden",
+    "nz_geonet": "GeoNet / Earth Sciences New Zealand (CC BY 3.0 NZ)",
 }
 
 _dns_cache = {}
